@@ -78,3 +78,36 @@ class CrawlRunSummary(BaseModel):
     discovered_pdfs_queued: int = 0
     discovered_pdfs_skipped: int = 0
     failure_reason_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class ChunkData(BaseModel):
+    """Normalized chunk payload produced from a CrawledDocument before persistence."""
+
+    document_id: int
+    chunk_index: int = Field(ge=0)
+    chunk_hash: str
+    text: str
+    token_count: int = Field(ge=0)
+    char_count: int = Field(ge=0)
+    source_url: str
+    canonical_url: str | None = None
+    title: str | None = None
+    category: str
+    section_heading: str | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    content_sha256: str
+    fetched_at: datetime
+
+
+class IndexingSummary(BaseModel):
+    """Summary of an idempotent document chunking/indexing run."""
+
+    db_path: str
+    documents_scanned: int
+    documents_indexed: int
+    documents_reindexed: int
+    documents_skipped_unchanged: int
+    documents_empty: int
+    chunks_created: int
+    chunks_deleted: int
+    total_chunks_in_db: int

@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     crawler_concurrency: int = 1
     crawler_sqlite_path: str = "data/crawl/dhara_crawl.db"
     crawler_inventory_csv_path: str = "data/reports/sitemap_inventory.csv"
+    database_url: str | None = None
+
+    chunk_target_tokens: int = 500
+    chunk_max_tokens: int = 600
+    chunk_overlap_tokens: int = 75
+    planned_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    planned_embedding_dim: int = 384
 
 
 @lru_cache(maxsize=1)

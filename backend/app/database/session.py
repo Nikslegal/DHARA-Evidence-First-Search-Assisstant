@@ -1,4 +1,4 @@
-"""SQLAlchemy engine and session management for local crawl persistence."""
+"""SQLAlchemy engine and session management for local SQLite and PostgreSQL persistence."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
+import app.models.chunks  # noqa: F401 - register DocumentChunk with Base.metadata
 from app.models.crawl import Base
 
 
@@ -37,8 +38,35 @@ def create_sqlite_engine(db_path: Path | str) -> Engine:
     return engine
 
 
+def create_db_engine(
+    *,
+    database_url: str | None = None,
+    sqlite_path: Path | str = "data/crawl/dhara_crawl.db",
+) -> Engine:
+    """Create a SQLAlchemy engine from DATABASE_URL (PostgreSQL/SQLite) or sqlite_path."""
+    if not database_url:
+        return create_sqlite_engine(sqlite_path)
+
+    if database_url.startswith("sqlite"):
+        engine = create_engine(
+            database_url,
+            connect_args={"check_same_thread": False},
+            future=True,
+        )
+
+        @event.listens_for(engine, "connect")
+        def _set_sqlite_fk(dbapi_conn: Any, _connection_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        return engine
+
+    return create_engine(database_url, pool_pre_ping=True, future=True)
+
+
 def init_db(engine: Engine) -> None:
-    """Create all database tables if they do not exist."""
+    """Create any missing database tables safely without dropping existing records."""
     Base.metadata.create_all(bind=engine)
 
 

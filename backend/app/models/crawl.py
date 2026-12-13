@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+if TYPE_CHECKING:
+    from app.models.chunks import DocumentChunk
 
 
 def _utcnow() -> datetime:
@@ -85,6 +89,11 @@ class CrawledDocument(Base):
         back_populates="document",
         cascade="all, delete-orphan",
         order_by="DocumentPage.page_number",
+    )
+    chunks: Mapped[list[DocumentChunk]] = relationship(
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="DocumentChunk.chunk_index",
     )
 
 

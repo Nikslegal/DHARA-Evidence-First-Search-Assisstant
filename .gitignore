@@ -46,3 +46,19 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Downloaded raw documents, processed data, and generated indexes
+data/
+raw_docs/
+processed/
+indexes/
+*.faiss
+*.index
+*.parquet
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+dump.rdb

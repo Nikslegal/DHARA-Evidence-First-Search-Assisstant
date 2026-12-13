@@ -1,0 +1,37 @@
+.header { position: relative; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 16px 24px; flex-wrap: wrap; padding: 14px 28px; background: var(--white); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.mark { width: 44px; height: 44px; flex: none; }
+.brandText { min-width: 0; }
+.title { margin: 0; color: var(--plum); font-size: 22px; line-height: 1; letter-spacing: .14em; font-weight: 700; }
+.subtitle { margin: 4px 0 0; color: var(--purple); font-size: 12px; font-weight: 700; line-height: 1.35; }
+.description { margin: 2px 0 0; color: var(--text); font-size: 12px; line-height: 1.35; }
+.nav { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; }
+.quickWrap { position: relative; }
+.quickButton { display: flex; align-items: center; justify-content: center; width: 42px; height: 42px; padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--white); color: var(--plum); }
+.quickButton:hover, .quickButton[aria-expanded="true"] { border-color: var(--purple); background: var(--lavender); }
+.quickGlyph { display: inline-grid; place-items: center; width: 22px; height: 22px; font-size: 21px; line-height: 1; }
+.quickMenu { position: absolute; top: calc(100% + 10px); right: 0; width: min(320px, calc(100vw - 28px)); padding: 9px; border: 1px solid var(--line); border-radius: 18px; background: var(--white); box-shadow: 0 16px 48px rgb(53 18 57 / 18%); }
+.menuCaption { margin: 7px 10px 6px; color: var(--purple); font-size: 10px; font-weight: 800; letter-spacing: .12em; }
+.menuItem { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 42px; padding: 0 10px; border-radius: 11px; color: var(--plum); font-size: 13px; font-weight: 650; text-align: left; }
+.menuItem:hover, .menuSelected { background: var(--lavender); }
+.menuItem > span:first-child:not(.menuMeta):not(.menuChevron) { width: 18px; color: var(--purple); font-size: 17px; text-align: center; }
+.menuIcon { width: 18px; height: 18px; color: var(--purple); }
+.menuChevron, .menuMeta { margin-left: auto; color: var(--purple); font-size: 11px; }
+.newConversation { color: var(--purple); }
+.historyPanel { margin: 0 3px 5px 28px; padding: 7px; border-left: 2px solid var(--lavender); }
+.historyNote, .emptyHistory { margin: 2px 4px 8px; color: var(--purple); font-size: 11px; line-height: 1.4; }
+.historyList { display: flex; flex-direction: column; gap: 2px; max-height: 190px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.historyItem { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 8px; border-radius: 9px; color: var(--text); text-align: left; }
+.historyItem:hover, .historyActive { background: var(--lavender); }
+.historyItem > span { overflow: hidden; font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.historyItem time { color: var(--purple); font-size: 10px; }
+.scopeHint { display: block; margin: 7px 10px 3px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--purple); font-size: 10px; }
+
+@media (max-width: 640px) {
+  .header { padding: 12px 15px; gap: 10px; }
+  .mark { width: 38px; height: 38px; }
+  .title { font-size: 19px; }
+  .subtitle, .description { font-size: 10px; }
+  .nav { margin-left: auto; gap: 7px; }
+  .quickButton { width: 38px; height: 38px; }
+}

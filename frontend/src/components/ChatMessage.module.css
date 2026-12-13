@@ -1,0 +1,67 @@
+.assistant,
+.user {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.assistant {
+  align-self: flex-start;
+  width: min(640px, 100%);
+  align-items: flex-start;
+}
+
+.user {
+  align-self: flex-end;
+  max-width: min(520px, 88%);
+  align-items: flex-end;
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.name {
+  color: var(--purple);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--lavender);
+  color: var(--purple);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.bubble {
+  margin: 0;
+  padding: 14px 16px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.assistantBubble {
+  border-radius: 4px 18px 18px 18px;
+  background: var(--plum);
+  color: var(--white);
+}
+
+.userBubble {
+  border: 1px solid var(--line);
+  border-radius: 18px 18px 4px 18px;
+  background: var(--white);
+  color: var(--text);
+}
+
+.time {
+  color: var(--purple);
+  font-size: 12px;
+}

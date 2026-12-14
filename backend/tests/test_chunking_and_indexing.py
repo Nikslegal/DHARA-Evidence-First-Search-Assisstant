@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
 from sqlalchemy import select
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -26,6 +27,32 @@ from app.models.crawl import CrawlUrlState, CrawledDocument, DocumentPage  # noq
 
 
 _FIXTURE_ONLY = "Synthetic fixture text for tests; it is not bank content."
+
+
+class FakePassageEmbedder:
+    model_id = "intfloat/multilingual-e5-small"
+    dimension = 384
+
+    def __init__(self, model_id: str | None = None) -> None:
+        if model_id is not None:
+            self.model_id = model_id
+        self.encoded_texts: list[str] = []
+
+    def embed_passages(self, passages: list[str]) -> list[list[float]]:
+        self.encoded_texts.extend(passages)
+        vectors = []
+        for passage in passages:
+            vector = [0.0] * self.dimension
+            vector[0] = 1.0
+            vector[1] = float((sum(passage.encode("utf-8")) % 100) + 1)
+            norm = (vector[0] ** 2 + vector[1] ** 2) ** 0.5
+            vectors.append([value / norm for value in vector])
+        return vectors
+
+
+@pytest.fixture
+def fake_embedder() -> FakePassageEmbedder:
+    return FakePassageEmbedder()
 
 
 def _create_document(
@@ -188,7 +215,9 @@ def test_pdf_chunks_retain_one_based_page_numbers_and_provenance(tmp_path: Path)
     engine.dispose()
 
 
-def test_indexing_is_idempotent_and_replaces_changed_content(tmp_path: Path) -> None:
+def test_indexing_is_idempotent_and_replaces_changed_content(
+    tmp_path: Path, fake_embedder: FakePassageEmbedder
+) -> None:
     db_path = tmp_path / "indexing.db"
     engine = create_sqlite_engine(db_path)
     init_db(engine)
@@ -210,12 +239,16 @@ def test_indexing_is_idempotent_and_replaces_changed_content(tmp_path: Path) -> 
         chunk_target_tokens=6,
         chunk_max_tokens=8,
         chunk_overlap_tokens=2,
+        embedder=fake_embedder,
     )
+    first_chunks = _load_chunks(db_path, document_id)
+    first_chunk_ids = [chunk.id for chunk in first_chunks]
     second = run_indexing_pipeline(
         db_path=db_path,
         chunk_target_tokens=6,
         chunk_max_tokens=8,
         chunk_overlap_tokens=2,
+        embedder=fake_embedder,
     )
 
     assert first.documents_indexed == 1
@@ -224,6 +257,9 @@ def test_indexing_is_idempotent_and_replaces_changed_content(tmp_path: Path) -> 
     assert second.documents_reindexed == 0
     assert second.documents_skipped_unchanged == 1
     assert second.chunks_created == 0
+    assert [chunk.id for chunk in _load_chunks(db_path, document_id)] == first_chunk_ids
+    assert len(fake_embedder.encoded_texts) == first.chunks_created
+    calls_before_content_change = len(fake_embedder.encoded_texts)
 
     changed_text = f"{_FIXTURE_ONLY} replacement version with updated fixture wording."
     engine = create_sqlite_engine(db_path)
@@ -241,6 +277,7 @@ def test_indexing_is_idempotent_and_replaces_changed_content(tmp_path: Path) -> 
         chunk_target_tokens=6,
         chunk_max_tokens=8,
         chunk_overlap_tokens=2,
+        embedder=fake_embedder,
     )
     engine = create_sqlite_engine(db_path)
     session_factory = create_session_factory(engine)
@@ -260,10 +297,16 @@ def test_indexing_is_idempotent_and_replaces_changed_content(tmp_path: Path) -> 
         == hashlib.sha256(changed_text.encode("utf-8")).hexdigest()
         for chunk in chunks
     )
+    assert all(chunk.embedding_model == fake_embedder.model_id for chunk in chunks)
+    assert all(chunk.embedding_dim == 384 and chunk.embedding_json for chunk in chunks)
+    assert all(len(json.loads(chunk.embedding_json)) == 384 for chunk in chunks)
+    assert len(fake_embedder.encoded_texts) > calls_before_content_change
     engine.dispose()
 
 
-def test_indexing_replaces_chunks_when_provenance_metadata_changes(tmp_path: Path) -> None:
+def test_indexing_replaces_chunks_when_provenance_metadata_changes(
+    tmp_path: Path, fake_embedder: FakePassageEmbedder
+) -> None:
     db_path = tmp_path / "metadata.db"
     engine = create_sqlite_engine(db_path)
     init_db(engine)
@@ -285,6 +328,7 @@ def test_indexing_replaces_chunks_when_provenance_metadata_changes(tmp_path: Pat
         chunk_target_tokens=20,
         chunk_max_tokens=24,
         chunk_overlap_tokens=3,
+        embedder=fake_embedder,
     )
     engine = create_sqlite_engine(db_path)
     session_factory = create_session_factory(engine)
@@ -300,6 +344,7 @@ def test_indexing_replaces_chunks_when_provenance_metadata_changes(tmp_path: Pat
         chunk_target_tokens=20,
         chunk_max_tokens=24,
         chunk_overlap_tokens=3,
+        embedder=fake_embedder,
     )
     engine = create_sqlite_engine(db_path)
     session_factory = create_session_factory(engine)
@@ -315,9 +360,123 @@ def test_indexing_replaces_chunks_when_provenance_metadata_changes(tmp_path: Pat
     assert updated.documents_skipped_unchanged == 0
     assert updated.chunks_deleted == initial.chunks_created
     assert all(chunk.title == "Updated fixture title" for chunk in chunks)
+    assert all(chunk.embedding_json for chunk in chunks)
     assert all(
         chunk.canonical_url == "https://fixture.invalid/updated-metadata"
         for chunk in chunks
     )
     assert all(chunk.content_sha256 == hashlib.sha256(text.encode("utf-8")).hexdigest() for chunk in chunks)
     engine.dispose()
+
+
+def _load_chunks(db_path: Path, document_id: int) -> list[DocumentChunk]:
+    engine = create_sqlite_engine(db_path)
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        chunks = session.scalars(
+            select(DocumentChunk)
+            .where(DocumentChunk.document_id == document_id)
+            .order_by(DocumentChunk.chunk_index)
+        ).all()
+    engine.dispose()
+    return chunks
+
+
+def test_changed_model_reembeds_existing_chunks_and_keeps_chunk_ids(
+    tmp_path: Path, fake_embedder: FakePassageEmbedder
+) -> None:
+    db_path = tmp_path / "model-change.db"
+    engine = create_sqlite_engine(db_path)
+    init_db(engine)
+    session_factory = create_session_factory(engine)
+    with session_factory.begin() as session:
+        document = _create_document(
+            session,
+            url="https://fixture.invalid/model-change",
+            category="html",
+            text=f"{_FIXTURE_ONLY} model identity fixture passage.",
+        )
+        document_id = document.id
+    engine.dispose()
+
+    run_indexing_pipeline(
+        db_path=db_path,
+        chunk_target_tokens=30,
+        chunk_max_tokens=32,
+        chunk_overlap_tokens=2,
+        embedder=fake_embedder,
+    )
+    before = _load_chunks(db_path, document_id)
+    before_ids = [chunk.id for chunk in before]
+    before_calls = len(fake_embedder.encoded_texts)
+
+    replacement_embedder = FakePassageEmbedder("fixture/changed-model")
+    run_indexing_pipeline(
+        db_path=db_path,
+        chunk_target_tokens=30,
+        chunk_max_tokens=32,
+        chunk_overlap_tokens=2,
+        embedder=replacement_embedder,
+    )
+    after = _load_chunks(db_path, document_id)
+
+    assert [chunk.id for chunk in after] == before_ids
+    assert len(replacement_embedder.encoded_texts) == len(after)
+    assert all(chunk.embedding_model == "fixture/changed-model" for chunk in after)
+    assert len(fake_embedder.encoded_texts) == before_calls
+
+
+def test_indexer_repairs_chunk_text_changed_without_hash_change(
+    tmp_path: Path, fake_embedder: FakePassageEmbedder
+) -> None:
+    db_path = tmp_path / "altered-chunk-text.db"
+    source_text = f"{_FIXTURE_ONLY} authoritative source passage for integrity repair."
+    engine = create_sqlite_engine(db_path)
+    init_db(engine)
+    session_factory = create_session_factory(engine)
+    with session_factory.begin() as session:
+        document = _create_document(
+            session,
+            url="https://fixture.invalid/altered-chunk-text",
+            category="html",
+            text=source_text,
+        )
+        document_id = document.id
+    engine.dispose()
+
+    run_indexing_pipeline(
+        db_path=db_path,
+        chunk_target_tokens=64,
+        chunk_max_tokens=64,
+        chunk_overlap_tokens=4,
+        embedder=fake_embedder,
+    )
+    original = _load_chunks(db_path, document_id)
+    assert len(original) == 1
+    original_hash = original[0].chunk_hash
+    encoded_before = len(fake_embedder.encoded_texts)
+
+    engine = create_sqlite_engine(db_path)
+    session_factory = create_session_factory(engine)
+    with session_factory.begin() as session:
+        stored = session.get(DocumentChunk, original[0].id)
+        assert stored is not None
+        stored.text = "corrupted local chunk text with unchanged hash"
+        assert stored.chunk_hash == original_hash
+    engine.dispose()
+
+    run_indexing_pipeline(
+        db_path=db_path,
+        chunk_target_tokens=64,
+        chunk_max_tokens=64,
+        chunk_overlap_tokens=4,
+        embedder=fake_embedder,
+    )
+    repaired = _load_chunks(db_path, document_id)
+
+    assert len(repaired) == 1
+    assert repaired[0].text == source_text
+    assert repaired[0].chunk_hash == original_hash
+    assert len(fake_embedder.encoded_texts) == encoded_before + 1
+    assert fake_embedder.encoded_texts[-1] == source_text
+    assert repaired[0].embedding_json is not None

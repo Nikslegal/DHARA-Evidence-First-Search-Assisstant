@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import delete, inspect, select
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -117,7 +117,143 @@ def test_search_reads_matching_chunks_and_preserves_provenance(tmp_path: Path) -
     assert first.fetched_at == fetched_at.replace(tzinfo=None)
 
 
-@pytest.mark.parametrize("top_k", [0, -1])
+def test_search_backfills_existing_chunks_and_repeated_initialization_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "backfill.db"
+    _seed_chunks(db_path, ["alpha evidence", "alpha evidence repeated"])
+
+    first = search_chunks("alpha", db_path=db_path)
+    second = search_chunks("alpha", db_path=db_path)
+
+    assert [item.chunk_id for item in first] == [item.chunk_id for item in second]
+    assert len(first) == 2
+
+
+def test_empty_database_initializes_fts_table(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty-fts.db"
+    assert search_chunks("", db_path=db_path) == []
+
+    engine = create_sqlite_engine(db_path)
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='document_chunks_fts'"
+        ).scalar_one_or_none() is None  # Empty queries return before opening the DB.
+    engine.dispose()
+
+    assert search_chunks("fixture", db_path=db_path) == []
+    engine = create_sqlite_engine(db_path)
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='document_chunks_fts'"
+        ).scalar_one() == "document_chunks_fts"
+    engine.dispose()
+
+
+def test_search_ranks_better_bm25_matches_first_and_limits_results(tmp_path: Path) -> None:
+    db_path = tmp_path / "ranking.db"
+    _seed_chunks(
+        db_path,
+        [
+            "alpha beta",
+            "alpha beta " + "irrelevant " * 80,
+            "alpha beta alpha beta alpha beta",
+        ],
+    )
+
+    results = search_chunks("alpha beta", top_k=2, db_path=db_path)
+
+    assert len(results) == 2
+    assert results[0].text == "alpha beta alpha beta alpha beta"
+    assert results[1].text == "alpha beta"
+
+
+def test_fts_triggers_sync_insert_update_and_delete(tmp_path: Path) -> None:
+    db_path = tmp_path / "triggers.db"
+    _seed_chunks(db_path, ["originaltoken evidence"])
+    assert len(search_chunks("originaltoken", db_path=db_path)) == 1
+
+    engine = create_sqlite_engine(db_path)
+    factory = create_session_factory(engine)
+    with factory.begin() as session:
+        chunk = session.scalar(select(DocumentChunk))
+        assert chunk is not None
+        chunk.text = "updatedtoken evidence"
+
+    assert search_chunks("originaltoken", db_path=db_path) == []
+    assert len(search_chunks("updatedtoken", db_path=db_path)) == 1
+
+    with factory.begin() as session:
+        chunk = session.scalar(select(DocumentChunk))
+        assert chunk is not None
+        session.delete(chunk)
+
+    assert search_chunks("updatedtoken", db_path=db_path) == []
+    engine.dispose()
+
+
+def test_indexer_style_delete_and_reinsert_keeps_one_search_result(tmp_path: Path) -> None:
+    db_path = tmp_path / "replacement.db"
+    _seed_chunks(db_path, ["oldreplacement evidence"])
+    assert len(search_chunks("oldreplacement", db_path=db_path)) == 1
+
+    engine = create_sqlite_engine(db_path)
+    factory = create_session_factory(engine)
+    with factory.begin() as session:
+        existing = session.scalar(select(DocumentChunk))
+        assert existing is not None
+        replacement = DocumentChunk(
+            document_id=existing.document_id,
+            chunk_index=existing.chunk_index,
+            chunk_hash=hashlib.sha256(b"newreplacement evidence").hexdigest(),
+            text="newreplacement evidence",
+            token_count=2,
+            char_count=23,
+            source_url=existing.source_url,
+            canonical_url=existing.canonical_url,
+            title=existing.title,
+            category=existing.category,
+            section_heading=existing.section_heading,
+            page_number=existing.page_number,
+            content_sha256=existing.content_sha256,
+            fetched_at=existing.fetched_at,
+        )
+        session.execute(delete(DocumentChunk).where(DocumentChunk.id == existing.id))
+        session.add(replacement)
+
+    assert search_chunks("oldreplacement", db_path=db_path) == []
+    found = search_chunks("newreplacement", db_path=db_path)
+    assert len(found) == 1
+    assert found[0].text == "newreplacement evidence"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("query", ["!!!", "...", "\" OR * NEAR(", "alpha:beta"])
+def test_query_syntax_is_treated_as_tokens_not_fts_operators(
+    query: str, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "safe-query.db"
+    _seed_chunks(db_path, ["alpha beta evidence"])
+
+    results = search_chunks(query, db_path=db_path)
+    if query in {"!!!", "...", "\" OR * NEAR("}:
+        assert results == []
+    else:
+        assert len(results) == 1
+
+
+def test_multilingual_fts_query(tmp_path: Path) -> None:
+    db_path = tmp_path / "multilingual.db"
+    _seed_chunks(db_path, ["बैंक सुविधा जानकारी"])
+    assert len(search_chunks("बैंक सुविधा", db_path=db_path)) == 1
+
+
+@pytest.mark.parametrize("top_k", [0, -1, True, 1.5])
 def test_search_rejects_invalid_top_k(top_k: int, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="top_k must be a positive integer"):
         search_chunks("fixture", top_k=top_k, db_path=tmp_path / "invalid.db")
+
+
+def test_search_rejects_non_string_query(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="query must be a string"):
+        search_chunks(None, db_path=tmp_path / "invalid-query.db")  # type: ignore[arg-type]

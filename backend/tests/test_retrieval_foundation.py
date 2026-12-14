@@ -17,7 +17,8 @@ if str(BACKEND_DIR) not in sys.path:
 from app.database.session import create_session_factory, create_sqlite_engine, init_db
 from app.models.chunks import DocumentChunk
 from app.models.crawl import Base, CrawlUrlState, CrawledDocument
-from app.retrieval.engine import search_chunks
+from app.retrieval.engine import search_chunks, search_chunks_with_scores
+from app.schemas.retrieval import RetrievedChunk
 
 
 def _seed_chunks(db_path: Path, chunk_texts: list[str]) -> datetime:
@@ -115,6 +116,29 @@ def test_search_reads_matching_chunks_and_preserves_provenance(tmp_path: Path) -
     assert first.page_number == 1
     assert first.content_sha256 == hashlib.sha256(b"synthetic fixture").hexdigest()
     assert first.fetched_at == fetched_at.replace(tzinfo=None)
+
+
+def test_score_bearing_search_preserves_existing_bm25_order_and_wrapper_type(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "bm25-scores.db"
+    _seed_chunks(
+        db_path,
+        [
+            "alpha beta",
+            "alpha beta " + "irrelevant " * 40,
+            "alpha beta alpha beta alpha beta",
+        ],
+    )
+
+    scored = search_chunks_with_scores("alpha beta", top_k=3, db_path=db_path)
+    existing_api = search_chunks("alpha beta", top_k=3, db_path=db_path)
+
+    assert [chunk.chunk_id for chunk in scored] == [chunk.chunk_id for chunk in existing_api]
+    assert [chunk.bm25_score for chunk in scored] == sorted(
+        chunk.bm25_score for chunk in scored
+    )
+    assert all(type(chunk) is RetrievedChunk for chunk in existing_api)
 
 
 def test_search_backfills_existing_chunks_and_repeated_initialization_is_idempotent(

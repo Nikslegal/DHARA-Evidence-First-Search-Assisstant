@@ -33,8 +33,13 @@ class Settings(BaseSettings):
     chunk_target_tokens: int = 500
     chunk_max_tokens: int = 600
     chunk_overlap_tokens: int = 75
-    planned_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    planned_embedding_model: str = "intfloat/multilingual-e5-small"
     planned_embedding_dim: int = 384
+    embedding_model_path: str = "data/models/multilingual-e5-small"
+
+    llm_ollama_base_url: str = "http://127.0.0.1:11434"
+    llm_ollama_model: str = "qwen3.5:4b-q4_K_M"
+    llm_ollama_timeout_seconds: float = 120.0
 
 
 @lru_cache(maxsize=1)

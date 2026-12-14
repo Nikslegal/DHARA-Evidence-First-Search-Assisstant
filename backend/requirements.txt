@@ -11,3 +11,7 @@ trafilatura
 pymupdf
 celery
 redis
+numpy
+torch
+transformers
+sentencepiece

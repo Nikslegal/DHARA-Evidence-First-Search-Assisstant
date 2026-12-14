@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 from pathlib import Path
 import sys
 
@@ -19,6 +21,7 @@ from app.database.session import create_session_factory, create_sqlite_engine, i
 from app.ingestion.chunker import chunk_document  # noqa: E402
 from app.models.chunks import DocumentChunk  # noqa: E402
 from app.models.crawl import CrawledDocument  # noqa: E402
+from app.retrieval.embeddings import LocalMultilingualEmbedder, PassageEmbedder  # noqa: E402
 from app.schemas.crawl import IndexingSummary  # noqa: E402
 
 
@@ -27,12 +30,60 @@ def _resolve_repo_path(path_value: str | Path) -> Path:
     return path if path.is_absolute() else REPO_ROOT / path
 
 
+def _embedding_is_current(chunk: DocumentChunk, embedder: PassageEmbedder) -> bool:
+    if (
+        chunk.embedding_model != embedder.model_id
+        or chunk.embedding_dim != embedder.dimension
+        or not chunk.embedding_json
+    ):
+        return False
+    try:
+        vector = json.loads(chunk.embedding_json)
+        if (
+            not isinstance(vector, list)
+            or len(vector) != embedder.dimension
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in vector
+            )
+        ):
+            return False
+        norm = math.sqrt(sum(value * value for value in vector))
+        return math.isfinite(norm) and math.isclose(norm, 1.0, rel_tol=1e-3, abs_tol=1e-3)
+    except (OverflowError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _persist_embedding(
+    chunk: DocumentChunk, vector: list[float], embedder: PassageEmbedder
+) -> None:
+    if (
+        len(vector) != embedder.dimension
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            for value in vector
+        )
+    ):
+        raise ValueError("Embedder returned a vector with invalid values or dimension")
+    norm = math.sqrt(sum(value * value for value in vector))
+    if not math.isfinite(norm) or not math.isclose(norm, 1.0, rel_tol=1e-3, abs_tol=1e-3):
+        raise ValueError("Embedder returned a vector that is not L2-normalized")
+    chunk.embedding_model = embedder.model_id
+    chunk.embedding_dim = embedder.dimension
+    chunk.embedding_json = json.dumps(vector, separators=(",", ":"), allow_nan=False)
+
+
 def run_indexing_pipeline(
     *,
     db_path: Path | str | None = None,
     chunk_target_tokens: int | None = None,
     chunk_max_tokens: int | None = None,
     chunk_overlap_tokens: int | None = None,
+    embedder: PassageEmbedder | None = None,
 ) -> IndexingSummary:
     """Index all stored documents atomically, replacing chunks when source hashes change."""
     settings = get_settings()
@@ -51,6 +102,15 @@ def run_indexing_pipeline(
         settings.chunk_overlap_tokens
         if chunk_overlap_tokens is None
         else chunk_overlap_tokens
+    )
+    active_embedder = (
+        embedder
+        if embedder is not None
+        else LocalMultilingualEmbedder(
+            _resolve_repo_path(settings.embedding_model_path),
+            model_id=settings.planned_embedding_model,
+            dimension=settings.planned_embedding_dim,
+        )
     )
 
     engine = create_sqlite_engine(effective_db_path)
@@ -91,7 +151,8 @@ def run_indexing_pipeline(
                     existing_chunks
                     and len(existing_chunks) == len(chunk_data)
                     and all(
-                        existing.source_url == chunk.source_url
+                        existing.text == chunk.text
+                        and existing.source_url == chunk.source_url
                         and existing.canonical_url == chunk.canonical_url
                         and existing.title == chunk.title
                         and existing.category == chunk.category
@@ -104,6 +165,19 @@ def run_indexing_pipeline(
                         for existing, chunk in zip(existing_chunks, chunk_data)
                     )
                 ):
+                    missing_embeddings = [
+                        existing
+                        for existing in existing_chunks
+                        if not _embedding_is_current(existing, active_embedder)
+                    ]
+                    if missing_embeddings:
+                        vectors = active_embedder.embed_passages(
+                            [chunk.text for chunk in missing_embeddings]
+                        )
+                        if len(vectors) != len(missing_embeddings):
+                            raise ValueError("Embedder returned an unexpected number of vectors")
+                        for chunk, vector in zip(missing_embeddings, vectors):
+                            _persist_embedding(chunk, vector, active_embedder)
                     documents_skipped_unchanged += 1
                     continue
 
@@ -119,27 +193,55 @@ def run_indexing_pipeline(
                     chunks_deleted += len(existing_chunks)
 
                 if chunk_data:
-                    session.add_all(
-                        [
-                            DocumentChunk(
-                                document_id=chunk.document_id,
-                                chunk_index=chunk.chunk_index,
-                                chunk_hash=chunk.chunk_hash,
-                                text=chunk.text,
-                                token_count=chunk.token_count,
-                                char_count=chunk.char_count,
-                                source_url=chunk.source_url,
-                                canonical_url=chunk.canonical_url,
-                                title=chunk.title,
-                                category=chunk.category,
-                                section_heading=chunk.section_heading,
-                                page_number=chunk.page_number,
-                                content_sha256=chunk.content_sha256,
-                                fetched_at=chunk.fetched_at,
-                            )
-                            for chunk in chunk_data
-                        ]
+                    reusable_by_text: dict[str, list[DocumentChunk]] = {}
+                    for existing in existing_chunks:
+                        if _embedding_is_current(existing, active_embedder):
+                            reusable_by_text.setdefault(existing.text, []).append(existing)
+
+                    reusable: dict[int, list[float]] = {}
+                    missing_chunks = []
+                    for chunk in chunk_data:
+                        candidates = reusable_by_text.get(chunk.text)
+                        if candidates:
+                            existing = candidates.pop(0)
+                            reusable[chunk.chunk_index] = json.loads(existing.embedding_json)
+                        else:
+                            missing_chunks.append(chunk)
+                    new_vectors = active_embedder.embed_passages(
+                        [chunk.text for chunk in missing_chunks]
                     )
+                    if len(new_vectors) != len(missing_chunks):
+                        raise ValueError("Embedder returned an unexpected number of vectors")
+                    vectors_by_index = dict(reusable)
+                    vectors_by_index.update(
+                        {
+                            chunk.chunk_index: vector
+                            for chunk, vector in zip(missing_chunks, new_vectors)
+                        }
+                    )
+                    new_chunks = []
+                    for chunk in chunk_data:
+                        indexed_chunk = DocumentChunk(
+                            document_id=chunk.document_id,
+                            chunk_index=chunk.chunk_index,
+                            chunk_hash=chunk.chunk_hash,
+                            text=chunk.text,
+                            token_count=chunk.token_count,
+                            char_count=chunk.char_count,
+                            source_url=chunk.source_url,
+                            canonical_url=chunk.canonical_url,
+                            title=chunk.title,
+                            category=chunk.category,
+                            section_heading=chunk.section_heading,
+                            page_number=chunk.page_number,
+                            content_sha256=chunk.content_sha256,
+                            fetched_at=chunk.fetched_at,
+                        )
+                        _persist_embedding(
+                            indexed_chunk, vectors_by_index[chunk.chunk_index], active_embedder
+                        )
+                        new_chunks.append(indexed_chunk)
+                    session.add_all(new_chunks)
                     chunks_created += len(chunk_data)
                     if existing_chunks:
                         documents_reindexed += 1

@@ -1,6 +1,9 @@
 """Shared application settings loaded from environment variables."""
 
 from functools import lru_cache
+from urllib.parse import urlsplit
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +17,7 @@ class Settings(BaseSettings):
     )
 
     app_env: str = "development"
+    api_cors_origins: tuple[str, ...] = ()
     crawler_base_url: str = "https://www.au.bank.in/"
     crawler_user_agent: str = "DHARA-EvidenceBot/0.1 (+https://www.au.bank.in/)"
     crawler_allowed_hosts: tuple[str, ...] = ("www.au.bank.in", "au.bank.in")
@@ -40,6 +44,45 @@ class Settings(BaseSettings):
     llm_ollama_base_url: str = "http://127.0.0.1:11434"
     llm_ollama_model: str = "qwen3.5:4b-q4_K_M"
     llm_ollama_timeout_seconds: float = 120.0
+
+    @field_validator("api_cors_origins")
+    @classmethod
+    def validate_api_cors_origins(cls, origins: tuple[str, ...]) -> tuple[str, ...]:
+        """Accept explicit HTTP(S) origins only; wildcard origins are forbidden."""
+        normalized: list[str] = []
+        for origin in origins:
+            candidate = origin.strip()
+            if not candidate or "*" in candidate:
+                raise ValueError("api_cors_origins must contain explicit origins, not wildcards")
+            try:
+                parts = urlsplit(candidate)
+                hostname = parts.hostname
+                port = parts.port
+            except ValueError as exc:
+                raise ValueError("api_cors_origins contains a malformed origin") from exc
+            if (
+                parts.scheme.lower() not in {"http", "https"}
+                or not hostname
+                or parts.username is not None
+                or parts.password is not None
+                or parts.path not in {"", "/"}
+                or parts.query
+                or parts.fragment
+                or (port is not None and port < 1)
+            ):
+                raise ValueError("api_cors_origins must contain valid HTTP(S) origins")
+
+            normalized_host = hostname.encode("idna").decode("ascii").lower()
+            authority = f"[{normalized_host}]" if ":" in normalized_host else normalized_host
+            if port is not None and not (
+                (parts.scheme.lower() == "http" and port == 80)
+                or (parts.scheme.lower() == "https" and port == 443)
+            ):
+                authority = f"{authority}:{port}"
+            normalized_origin = f"{parts.scheme.lower()}://{authority}"
+            if normalized_origin not in normalized:
+                normalized.append(normalized_origin)
+        return tuple(normalized)
 
 
 @lru_cache(maxsize=1)

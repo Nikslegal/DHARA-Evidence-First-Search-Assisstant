@@ -31,6 +31,11 @@ from app.retrieval.engine import (
     search_chunks,
     search_chunks_postgresql_with_scores,
 )
+import app.retrieval.hybrid_engine as hybrid_engine
+from app.retrieval.embeddings import EXPECTED_DIMENSION, MODEL_ID
+from app.retrieval.hybrid_engine import HybridRetrievalError, search_chunks_hybrid
+from app.retrieval.vector_engine import search_chunks_by_vector
+from app.schemas.retrieval import HybridRetrievedChunk
 
 
 _TEST_DATABASE_URL = os.environ.get("DHARA_TEST_POSTGRES_URL")
@@ -332,3 +337,246 @@ def test_postgresql_runtime_transaction_rolls_back_failed_fixture_write(
 
     with database.session() as session:
         assert session.get(CrawlUrlState, normalized_url) is None
+
+
+class _HybridQueryEmbedder:
+    model_id = MODEL_ID
+    dimension = EXPECTED_DIMENSION
+
+    def __init__(self, vector: list[float] | None) -> None:
+        self.vector = vector
+
+    def embed_query(self, _query: str) -> list[float] | None:
+        return self.vector
+
+
+def _hybrid_vector(first: float = 1.0) -> list[float]:
+    return [first, *([0.0] * (EXPECTED_DIMENSION - 1))]
+
+
+def _create_hybrid_fixture(database: DatabaseRuntime, marker: str) -> tuple[str, int, list[int]]:
+    normalized_url = f"https://fixture.invalid/postgresql-hybrid/{marker}"
+    now = datetime.now(UTC)
+    content_hash = hashlib.sha256(marker.encode("utf-8")).hexdigest()
+    chunk_ids: list[int] = []
+    with database.transaction() as session:
+        session.add(
+            CrawlUrlState(
+                normalized_url=normalized_url,
+                original_url=normalized_url,
+                category="fixture",
+                sitemap_source="synthetic-test-fixture",
+                status="success",
+            )
+        )
+        document = CrawledDocument(
+            normalized_url=normalized_url,
+            source_url=normalized_url,
+            final_url=normalized_url,
+            canonical_url=normalized_url,
+            category="fixture",
+            content_type="text/plain",
+            title="Synthetic hybrid fixture; not bank content",
+            headings_json="[]",
+            extracted_text="Synthetic hybrid fixture text only.",
+            extractor_used="test-fixture",
+            word_count=6,
+            content_sha256=content_hash,
+            fetched_at=now,
+        )
+        session.add(document)
+        session.flush()
+        entries = [
+            (f"fixturelex {marker} overlap", _hybrid_vector()),
+            (f"fixturelex {marker} lexical-only", None),
+            ("vector-only synthetic content", _hybrid_vector()),
+            (f"fixturelex {marker} lexical-other", None),
+        ]
+        for index, (text, vector) in enumerate(entries):
+            chunk = DocumentChunk(
+                document_id=document.id,
+                chunk_index=index,
+                chunk_hash=hashlib.sha256(f"{marker}:{index}".encode()).hexdigest(),
+                text=text,
+                token_count=len(text.split()),
+                char_count=len(text),
+                source_url=normalized_url,
+                canonical_url=normalized_url,
+                title="Synthetic hybrid fixture; not bank content",
+                category="fixture",
+                section_heading="Synthetic fixture section",
+                page_number=None,
+                content_sha256=content_hash,
+                fetched_at=now,
+                embedding_model=MODEL_ID if vector is not None else None,
+                embedding_dim=EXPECTED_DIMENSION if vector is not None else None,
+                embedding_vector=vector,
+            )
+            session.add(chunk)
+            session.flush()
+            chunk_ids.append(chunk.id)
+        document_id = document.id
+    return normalized_url, document_id, chunk_ids
+
+
+def _remove_hybrid_fixture(
+    database: DatabaseRuntime, normalized_url: str, document_id: int
+) -> None:
+    with database.transaction() as session:
+        document = session.get(CrawledDocument, document_id)
+        if document is not None:
+            session.delete(document)
+        url_state = session.get(CrawlUrlState, normalized_url)
+        if url_state is not None:
+            session.delete(url_state)
+
+
+@_REQUIRES_POSTGRES
+def test_postgresql_hybrid_fuses_real_retrievers_and_preserves_contract(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = uuid4().hex
+    normalized_url, document_id, ids = _create_hybrid_fixture(database, marker)
+    configured = type(
+        "ConfiguredEmbedding",
+        (),
+        {"planned_embedding_model": MODEL_ID, "planned_embedding_dim": EXPECTED_DIMENSION},
+    )()
+    monkeypatch.setattr(hybrid_engine, "get_settings", lambda: configured)
+    lexical_limits: list[int] = []
+    vector_limits: list[int] = []
+
+    def lexical(query: str, *, top_k: int, database: DatabaseRuntime):
+        lexical_limits.append(top_k)
+        results = search_chunks_postgresql_with_scores(
+            query, top_k=top_k, database=database
+        )
+        return [*results, results[0]] if results else results
+
+    def vector(query: str, *, top_k: int, database: DatabaseRuntime, embedder):
+        vector_limits.append(top_k)
+        results = search_chunks_by_vector(
+            query, top_k=top_k, database=database, embedder=embedder
+        )
+        return [*results, results[0]] if results else results
+
+    try:
+        query = f"fixturelex {marker}"
+        results = search_chunks_hybrid(
+            query,
+            top_k=5,
+            rrf_k=60,
+            database=database,
+            bm25_retriever=lexical,
+            vector_retriever=vector,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+
+        assert [item.chunk_id for item in results] == ids
+        assert all(isinstance(item, HybridRetrievedChunk) for item in results)
+        overlap, lexical_only, vector_only, lexical_other = results
+        assert (overlap.bm25_rank, overlap.vector_rank) == (1, 1)
+        assert overlap.rrf_score == pytest.approx(2 / 61)
+        assert lexical_only.bm25_rank == 2 and lexical_only.vector_rank is None
+        assert lexical_only.bm25_score is None
+        assert lexical_only.rrf_score == pytest.approx(1 / 62)
+        assert vector_only.bm25_rank is None and vector_only.vector_rank == 2
+        assert vector_only.rrf_score == pytest.approx(1 / 62)
+        assert lexical_other.bm25_rank == 3 and lexical_other.vector_rank is None
+        assert lexical_other.rrf_score == pytest.approx(1 / 63)
+        assert len({item.chunk_id for item in results}) == len(results)
+        assert all(item.document_id == document_id for item in results)
+        assert all(item.source_url == normalized_url for item in results)
+        assert all(item.canonical_url == normalized_url for item in results)
+        assert all(item.content_sha256 == hashlib.sha256(marker.encode()).hexdigest() for item in results)
+        assert lexical_limits == [5] and vector_limits == [5]
+
+        limited = search_chunks_hybrid(
+            query,
+            top_k=2,
+            database=database,
+            bm25_retriever=lexical,
+            vector_retriever=vector,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+        assert [item.chunk_id for item in limited] == ids[:2]
+        assert lexical_limits[-1] == vector_limits[-1] == 2
+        assert len(limited) == 2
+
+        lexical_only_results = search_chunks_hybrid(
+            query,
+            database=database,
+            embedder=_HybridQueryEmbedder(None),
+        )
+        assert lexical_only_results
+        assert all(item.vector_rank is None for item in lexical_only_results)
+
+        vector_only_results = search_chunks_hybrid(
+            f"unmatched {marker}",
+            database=database,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+        fixture_vector_only = [
+            item for item in vector_only_results if item.document_id == document_id
+        ]
+        assert fixture_vector_only
+        assert all(item.bm25_rank is None for item in fixture_vector_only)
+
+        assert search_chunks_hybrid(
+            f"unmatched {marker}",
+            database=database,
+            embedder=_HybridQueryEmbedder(None),
+        ) == []
+    finally:
+        _remove_hybrid_fixture(database, normalized_url, document_id)
+
+
+@_REQUIRES_POSTGRES
+@pytest.mark.parametrize("failed_retriever", ["lexical", "vector"])
+def test_postgresql_hybrid_failures_are_wrapped_without_sqlite_fallback(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_retriever: str,
+) -> None:
+    configured = type(
+        "ConfiguredEmbedding",
+        (),
+        {"planned_embedding_model": MODEL_ID, "planned_embedding_dim": EXPECTED_DIMENSION},
+    )()
+    monkeypatch.setattr(hybrid_engine, "get_settings", lambda: configured)
+    fallback_called = False
+
+    def forbidden_sqlite(*_args, **_kwargs):
+        nonlocal fallback_called
+        fallback_called = True
+        raise AssertionError("SQLite retrieval must not be used for PostgreSQL")
+
+    monkeypatch.setattr(hybrid_engine, "search_chunks_with_scores", forbidden_sqlite)
+    if failed_retriever == "lexical":
+        def fail_lexical(*_args, **_kwargs):
+            raise DatabaseUnavailableError("synthetic PostgreSQL lexical failure")
+
+        monkeypatch.setattr(hybrid_engine, "search_chunks_postgresql_with_scores", fail_lexical)
+        expected_name = "Lexical"
+    else:
+        monkeypatch.setattr(
+            hybrid_engine,
+            "search_chunks_postgresql_with_scores",
+            lambda *_args, **_kwargs: [],
+        )
+
+        def fail_vector(*_args, **_kwargs):
+            raise DatabaseUnavailableError("synthetic PostgreSQL vector failure")
+
+        monkeypatch.setattr(hybrid_engine, "search_chunks_by_vector", fail_vector)
+        expected_name = "Vector"
+
+    with pytest.raises(HybridRetrievalError) as error:
+        search_chunks_hybrid(
+            "synthetic failure query",
+            database=database,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+    assert error.value.retriever == expected_name
+    assert fallback_called is False

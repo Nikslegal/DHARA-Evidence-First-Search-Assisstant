@@ -1,93 +1,109 @@
 # DHARA
 
-DHARA is a local-first conversational search assistant for AU Bank information. A person asks a question in ordinary language. The system is structured so that collecting sources, extracting content, storing it, searching it, drafting an answer, and checking that answer stay in separate modules.
+DHARA is an evidence-first conversational search assistant for AU Bank
+information. It accepts English, Hindi, and Hinglish queries, retrieves
+source-backed passages, and returns claims with citations only when the
+verification pipeline can support them. Otherwise, it abstains rather than
+guessing.
 
-This repository is the project skeleton: folders, dependency declarations, and local configuration. Application behavior is not implemented. Dependencies are not installed. No remote services are configured.
+## Project status and data availability
 
-The backend and frontend are independent. They share configuration only through environment variables.
+**PostgreSQL hybrid chat retrieval and source-metadata loading are integrated
+and tested.** The API's `ChatService` uses PostgreSQL lexical and vector
+retrieval, loads metadata through the same PostgreSQL runtime, prepares
+provenance-checked evidence, and runs answer generation and claim verification.
+Synthetic PostgreSQL integration tests exercise this path, including empty
+retrieval abstention.
 
-## Structure
+Crawler and indexer persistence are still SQLite-based. Integrating ingestion
+and indexing with PostgreSQL remains pending; until that work is complete,
+existing SQLite corpus data is not automatically transferred into PostgreSQL.
+An explicit embedding-vector backfill utility is available for validated legacy
+embedding data.
 
-```text
-DHARA/
-├── backend/          Python and FastAPI
-│   ├── app/          api, core, crawler, extraction, ingestion,
-│   │                 retrieval, llm, verification, security,
-│   │                 database, models, schemas, services
-│   ├── tests/
-│   ├── requirements.txt
-│   └── README.md
-├── frontend/         React, TypeScript, and Vite
-│   ├── public/
-│   ├── src/          assets, components, pages, hooks,
-│   │                 services, types, utils
-│   ├── package.json
-│   └── README.md
-├── database/         init.sql
-├── evaluation/       datasets and results
-├── infra/            local Docker Compose services
-├── docs/
-├── .env.example
-├── .gitignore
-└── README.md
-```
+AU Bank crawling access has not yet been granted. This repository does not
+claim that real AU Bank pages or policies are indexed or validated. Engineering
+tests use synthetic fixtures only; those fixtures are not actual AU Bank
+documents, policies, rates, or other bank facts.
 
-`docs/` is reserved for later design notes. `evaluation/datasets` holds future question sets. `evaluation/results` holds future run outputs.
+## Architecture
 
-## Local development
+| Area | Current implementation |
+| --- | --- |
+| Crawling and ingestion | Sitemap discovery, crawl policy checks, and document ingestion are implemented with SQLite persistence. |
+| Extraction and chunking | HTML/PDF extraction, text cleaning and normalization, and evidence-preserving chunking prepare documents for indexing. |
+| Embeddings | Local multilingual E5 generates normalized 384-dimensional passage and query embeddings. The SQLite indexer stores passage embeddings as JSON; a separate utility can copy validated embeddings into PostgreSQL `pgvector`. |
+| PostgreSQL storage | Alembic migrations create the PostgreSQL schema, enable the `vector` extension, and add a nullable 384-dimensional vector column. |
+| Lexical retrieval | PostgreSQL uses a trigger-maintained `tsvector` column, a GIN index, and parameterized full-text search. |
+| Vector retrieval | PostgreSQL uses pgvector cosine similarity over stored embeddings. |
+| Hybrid retrieval | Lexical and vector rankings are fused using equal-weight Reciprocal Rank Fusion (RRF; default `rrf_k=60`). |
+| ChatService and evidence | The service loads source metadata, prepares citation-ready evidence, generates a structured answer, and verifies claims against the evidence. |
+| Safety behavior | Invalid provenance is excluded; insufficient or absent evidence results in abstention. The API returns the verified response shape, not an unchecked draft. |
+| Frontend | A React, TypeScript, and Vite client calls the FastAPI chat endpoint and displays answers and citation evidence. |
 
-### Prerequisites
+PostgreSQL chat integration does not mean the crawler or indexing pipeline has
+moved off SQLite. Retrieval quality for Hindi and Hinglish, in particular,
+still requires evaluation against an authorized real corpus; PostgreSQL's
+`simple` text-search configuration is not a Hindi linguistic analyzer.
 
-- Python 3.11 or newer
-- Node.js 20 or newer
-- Docker, for local PostgreSQL with pgvector and Redis
+## Technology
 
-### Environment
+- Python 3.11, FastAPI, SQLAlchemy, and Alembic.
+- PostgreSQL 16 with pgvector; `tsvector`/GIN lexical search.
+- Local multilingual E5 embeddings (384 dimensions).
+- Ollama-compatible local answer-generation provider.
+- React, TypeScript, and Vite frontend.
+- Docker Compose for local PostgreSQL.
 
-Copy `.env.example` to `.env` at the repository root. Fill in `POSTGRES_PASSWORD` and replace `PASSWORD` inside `DATABASE_URL`. `.env` stays on this machine. `.gitignore` excludes it.
+## Quick start
 
-### PostgreSQL database
+Prerequisites: the repository-root Python virtual environment (`.venv`),
+Node.js/npm for the frontend, Docker for PostgreSQL, and a locally available
+Ollama service/model for chat generation.
 
-From the repository root, after `.env` exists:
+1. From the repository root, create a local environment file if needed:
 
-```powershell
-docker compose --env-file .env -f infra/docker-compose.yml up -d
-```
+   ```powershell
+   if (-not (Test-Path .env)) {
+       Copy-Item .env.example .env
+   }
+   ```
 
-Compose starts local PostgreSQL 16 with pgvector, a persistent named volume,
-and a database health check. The PostgreSQL port is bound to loopback only.
-After configuring `DATABASE_URL`, apply the initial PostgreSQL schema and
-enable the vector extension with Alembic:
+   Set `POSTGRES_PASSWORD` and configure `DATABASE_URL` privately in `.env`.
+   Compose publishes PostgreSQL on loopback port `5433` (container port `5432`),
+   so the configured host connection must use port `5433`. Keep `.env`
+   uncommitted and do not share its credentials.
 
-```powershell
-.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
-```
+2. Start PostgreSQL, install backend requirements, and apply migrations:
 
-The migration does not import or alter the existing SQLite database. Stop the
-PostgreSQL service with:
+   ```powershell
+   docker compose --env-file .env -f infra/docker-compose.yml up -d
+   .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+   .\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
+   ```
 
-```powershell
-docker compose --env-file .env -f infra/docker-compose.yml down
-```
+3. In a repository-root terminal, start the API:
 
-### Backend
+   ```powershell
+   .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+   ```
 
-From `backend/`:
+   The chat endpoint is `POST /api/v1/chat`; `/health` is a liveness check, not
+   a database or model readiness check. Without relevant authorized source
+   documents, questions about AU Bank policy should result in abstention.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
+4. To run the frontend, use a separate terminal:
 
-Leave the virtual environment uncreated until you are ready to develop. See `backend/README.md` for the package map.
+   ```powershell
+   Set-Location frontend
+   npm install
+   npm run dev
+   ```
 
-### Frontend
+   The Vite configuration binds to `127.0.0.1:5173`. Configure the matching
+   origin in `API_CORS_ORIGINS` if it is not already present in your local
+   environment file. The frontend API base URL can be set with
+   `VITE_API_BASE_URL`.
 
-From `frontend/`:
-
-```powershell
-npm install
-```
-
-`package.json` already declares the React, TypeScript, and Vite scripts (`dev`, `build`, `preview`). The UI source and Vite config are not in this skeleton yet. See `frontend/README.md`. The API base URL placeholder is `VITE_API_BASE_URL`.
+For component details, see the [backend guide](backend/README.md), [frontend
+guide](frontend/README.md), and [evaluation guide](evaluation/README.md).

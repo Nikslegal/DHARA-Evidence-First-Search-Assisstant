@@ -8,13 +8,15 @@ from pathlib import Path
 from typing import Protocol
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
-from app.database.runtime import DatabaseRuntime
+from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.database.session import create_session_factory, create_sqlite_engine, init_db
 from app.models.chunks import DocumentChunk
 from app.retrieval.database import resolve_database_path, resolve_repository_path
 from app.retrieval.embeddings import (
+    EXPECTED_DIMENSION,
     EmbeddingModelError,
     LocalMultilingualEmbedder,
 )
@@ -84,6 +86,76 @@ def _default_embedder() -> LocalMultilingualEmbedder:
     )
 
 
+def _search_postgresql(
+    query: str,
+    *,
+    top_k: int,
+    database: DatabaseRuntime,
+    embedder: QueryEmbedder,
+    model_id: str,
+    dimension: int,
+) -> list[VectorRetrievedChunk]:
+    """Retrieve PostgreSQL vectors with pgvector cosine distance."""
+    if dimension != EXPECTED_DIMENSION:
+        raise ValueError(
+            f"PostgreSQL vector retrieval requires {EXPECTED_DIMENSION}-dimensional embeddings"
+        )
+
+    query_embedding = embedder.embed_query(query)
+    if query_embedding is None:
+        return []
+    query_vector = _validated_unit_vector(query_embedding, EXPECTED_DIMENSION)
+    if query_vector is None:
+        raise EmbeddingModelError(
+            "Query embedder returned an invalid, non-finite, unnormalized, "
+            f"or non-{EXPECTED_DIMENSION}-dimensional vector"
+        )
+
+    cosine_distance = DocumentChunk.embedding_vector.cosine_distance(query_vector)
+    statement = (
+        select(DocumentChunk, cosine_distance.label("cosine_distance"))
+        .where(
+            DocumentChunk.embedding_vector.is_not(None),
+            DocumentChunk.embedding_model == model_id,
+            DocumentChunk.embedding_dim == dimension,
+        )
+        .order_by(
+            cosine_distance.asc(),
+            DocumentChunk.document_id.asc(),
+            DocumentChunk.chunk_index.asc(),
+            DocumentChunk.id.asc(),
+        )
+        .limit(top_k)
+    )
+
+    try:
+        with database.session() as session:
+            rows = session.execute(statement).all()
+    except SQLAlchemyError:
+        raise DatabaseUnavailableError(
+            "PostgreSQL vector retrieval could not complete."
+        ) from None
+
+    return [
+        VectorRetrievedChunk(
+            chunk_id=chunk.id,
+            document_id=chunk.document_id,
+            chunk_index=chunk.chunk_index,
+            text=chunk.text,
+            source_url=chunk.source_url,
+            canonical_url=chunk.canonical_url,
+            title=chunk.title,
+            category=chunk.category,
+            section_heading=chunk.section_heading,
+            page_number=chunk.page_number,
+            content_sha256=chunk.content_sha256,
+            fetched_at=chunk.fetched_at,
+            similarity_score=1.0 - float(distance),
+        )
+        for chunk, distance in rows
+    ]
+
+
 def search_chunks_by_vector(
     query: str,
     *,
@@ -112,6 +184,15 @@ def search_chunks_by_vector(
     if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension < 1:
         raise ValueError("embedder must provide a positive integer dimension")
 
+    if database is not None and database.dialect == "postgresql":
+        return _search_postgresql(
+            query,
+            top_k=top_k,
+            database=database,
+            embedder=active_embedder,
+            model_id=model_id,
+            dimension=dimension,
+        )
     if database is not None and database.dialect != "sqlite":
         raise ValueError("Python cosine retrieval requires an explicit SQLite database")
     owns_engine = database is None

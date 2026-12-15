@@ -9,22 +9,28 @@ from typing import Callable
 from app.core.config import get_settings
 from app.database.runtime import DatabaseRuntime
 from app.retrieval.database import resolve_database_path
-from app.retrieval.engine import search_chunks_with_scores
+from app.retrieval.engine import (
+    search_chunks_postgresql_with_scores,
+    search_chunks_with_scores,
+)
 from app.retrieval.vector_engine import QueryEmbedder, search_chunks_by_vector
 from app.schemas.retrieval import (
     BM25RetrievedChunk,
     HybridRetrievedChunk,
+    PostgreSQLLexicalRetrievedChunk,
+    RetrievedChunk,
     VectorRetrievedChunk,
 )
 
 
-BM25Retriever = Callable[..., list[BM25RetrievedChunk]]
+LexicalRetrievedChunk = BM25RetrievedChunk | PostgreSQLLexicalRetrievedChunk
+LexicalRetriever = Callable[..., list[LexicalRetrievedChunk]]
 VectorRetriever = Callable[..., list[VectorRetrievedChunk]]
 
 
 @dataclass
 class _FusionEntry:
-    chunk: BM25RetrievedChunk | VectorRetrievedChunk
+    chunk: RetrievedChunk
     bm25_rank: int | None = None
     vector_rank: int | None = None
     bm25_score: float | None = None
@@ -61,7 +67,7 @@ def search_chunks_hybrid(
     rrf_k: int = 60,
     db_path: Path | str | None = None,
     database: DatabaseRuntime | None = None,
-    bm25_retriever: BM25Retriever | None = None,
+    bm25_retriever: LexicalRetriever | None = None,
     vector_retriever: VectorRetriever | None = None,
     embedder: QueryEmbedder | None = None,
 ) -> list[HybridRetrievedChunk]:
@@ -80,35 +86,43 @@ def search_chunks_hybrid(
     if not query.strip():
         return []
 
-    if database is not None and database.dialect != "sqlite":
-        raise HybridRetrievalError("PostgreSQL retrieval is not implemented yet")
-
-    resolved_db_path = (
-        database.sqlite_path
-        if database is not None
-        else resolve_database_path(db_path)
-    )
-    lexical_search = (
-        bm25_retriever if bm25_retriever is not None else search_chunks_with_scores
-    )
+    if database is None:
+        resolved_db_path = resolve_database_path(db_path)
+        lexical_search = bm25_retriever or search_chunks_with_scores
+        lexical_error_name = "BM25"
+    elif database.dialect == "sqlite":
+        resolved_db_path = database.sqlite_path
+        lexical_search = bm25_retriever or search_chunks_with_scores
+        lexical_error_name = "BM25"
+    elif database.dialect == "postgresql":
+        # Keep the scored PostgreSQL type so lexical rank/provenance are retained.
+        # ts_rank_cd is deliberately not copied into the public bm25_score field.
+        resolved_db_path = None
+        lexical_search = bm25_retriever or search_chunks_postgresql_with_scores
+        lexical_error_name = "Lexical"
+    else:
+        raise HybridRetrievalError("Database backend is unsupported")
     vector_search = (
         vector_retriever if vector_retriever is not None else search_chunks_by_vector
     )
 
     try:
-        lexical_kwargs = {"top_k": top_k, "db_path": resolved_db_path}
+        lexical_kwargs = {"top_k": top_k}
+        if resolved_db_path is not None:
+            lexical_kwargs["db_path"] = resolved_db_path
         if database is not None:
             lexical_kwargs["database"] = database
-        bm25_results = lexical_search(query, **lexical_kwargs)
+        lexical_results = lexical_search(query, **lexical_kwargs)
     except Exception as exc:
-        raise HybridRetrievalError("BM25") from exc
+        raise HybridRetrievalError(lexical_error_name) from exc
 
     try:
         vector_kwargs = {
             "top_k": top_k,
-            "db_path": resolved_db_path,
             "embedder": embedder,
         }
+        if resolved_db_path is not None:
+            vector_kwargs["db_path"] = resolved_db_path
         if database is not None:
             vector_kwargs["database"] = database
         vector_results = vector_search(query, **vector_kwargs)
@@ -116,15 +130,20 @@ def search_chunks_hybrid(
         raise HybridRetrievalError("Vector") from exc
 
     combined: dict[int, _FusionEntry] = {}
-    seen_bm25: set[int] = set()
-    for rank, result in enumerate(bm25_results, start=1):
-        if result.chunk_id in seen_bm25:
+    seen_lexical: set[int] = set()
+    for rank, result in enumerate(lexical_results, start=1):
+        if result.chunk_id in seen_lexical:
             continue
-        seen_bm25.add(result.chunk_id)
+        seen_lexical.add(result.chunk_id)
+        lexical_score = (
+            result.bm25_score
+            if isinstance(result, BM25RetrievedChunk)
+            else None
+        )
         combined[result.chunk_id] = _FusionEntry(
             chunk=result,
             bm25_rank=rank,
-            bm25_score=result.bm25_score,
+            bm25_score=lexical_score,
         )
 
     seen_vector: set[int] = set()

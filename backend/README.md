@@ -1,183 +1,266 @@
 # DHARA backend
 
-Python 3.11 and FastAPI backend for DHARA, an evidence-first conversational
-search assistant. The backend prepares source-backed evidence, generates a
-candidate answer, and returns only the claim verifier's accepted answer or a
-fail-closed abstention.
+The Python 3.11 / FastAPI backend implements DHARA's evidence-first chat
+pipeline. Chat queries may request automatic language selection, English, Hindi,
+or Hinglish. The backend retrieves passages, validates their provenance,
+generates a structured draft, and returns only claims accepted by verification.
+When evidence is missing, invalid, or insufficient, it abstains.
 
 ## Architecture
 
 | Package | Responsibility |
 | --- | --- |
-| `app/api` | FastAPI routes and dependency injection |
-| `app/core` | Shared environment-backed settings |
-| `app/crawler` | Sitemap discovery and source collection |
+| `app/api` | FastAPI endpoints, dependency injection, and sanitized HTTP errors |
+| `app/core` | Environment-backed settings |
+| `app/crawler` | Sitemap discovery, host and URL-scope checks, robots evaluation, and polite fetching |
 | `app/extraction` | HTML and PDF text extraction |
-| `app/ingestion` | Chunking, indexing, and passage embeddings |
-| `app/retrieval` | SQLite FTS5 BM25, vector search, and RRF hybrid retrieval |
-| `app/evidence` | Evidence preparation and citation provenance validation |
+| `app/ingestion` | Text preparation, evidence-preserving chunking, SQLite persistence, and passage embeddings |
+| `app/retrieval` | SQLite and PostgreSQL lexical/vector retrieval, hybrid ranking, and embedding backfill |
+| `app/evidence` | Evidence preparation and citation/provenance validation |
 | `app/llm` | Async provider protocol and local Ollama HTTP adapter |
 | `app/generation` | Evidence-grounded structured answer generation |
 | `app/verification` | Claim-level evidence assessment and filtering |
-| `app/services` | Chat pipeline orchestration |
-| `app/schemas` | Shared request, response, and domain schemas |
-| `app/models` and `app/database` | Persistence models and database utilities |
+| `app/services` | ChatService orchestration |
+| `app/schemas` | Request, response, and domain schemas |
+| `app/models` and `app/database` | SQLAlchemy models, engines, sessions, and transactions |
 
-The database foundation supports an explicitly configured PostgreSQL URL and
-an application-scoped SQLAlchemy engine/session factory. PostgreSQL schema
-changes are managed with Alembic (`alembic -c backend/alembic.ini upgrade
-head` from the repository root); `init_db()` is reserved for SQLite tests.
-The current crawler, indexer, BM25/vector retrieval, and source-metadata paths
-still use SQLite and will be moved in later migration phases. PostgreSQL setup
-here does not yet make chat retrieval PostgreSQL-backed.
+The frontend calls `POST /api/v1/chat`; the backend remains independently
+configurable through environment variables. See the [API section](#api) and
+the frontend's `VITE_API_BASE_URL` setting.
 
-The chat flow is hybrid retrieval → source metadata loading → evidence
-preparation → answer generation → claim verification. `GET /health` is a
-liveness check only; it does not check database or model readiness.
+## Database architecture
 
-## Prerequisites
+DHARA currently has two database paths:
 
-- Python 3.11.9 and the repository-root `.venv`.
-- A configured SQLite corpus at `CRAWLER_SQLITE_PATH` for retrieval. The default
-  is `data/crawl/dhara_crawl.db`.
-- Local multilingual E5 model files for vector retrieval. Runtime model loading
-  uses local files and does not download them.
-- Ollama and the configured local generation model for chat inference. The
-  application does not download an Ollama model.
+- **SQLite:** The crawler and indexer persist crawl state, documents, chunks,
+  and generated passage embeddings to the configured SQLite corpus. SQLite
+  FTS5 and Python cosine retrieval remain available for this path.
+- **PostgreSQL:** The app can create an application-scoped SQLAlchemy engine
+  and session factory from `DATABASE_URL`. `DatabaseRuntime` passes that shared
+  runtime into operations; each operation opens and closes its own SQLAlchemy
+  session. PostgreSQL chat retrieval and source-metadata loading are integrated.
 
-No live AU Bank corpus or successful real Ollama inference is assumed by this
-documentation. The API and backend tests use offline fixtures and fake
-providers where appropriate.
+Crawler and indexer persistence have **not** been migrated to PostgreSQL.
+PostgreSQL schema support does not make the ingestion pipeline write to
+PostgreSQL.
 
-## Installation and environment
+### PostgreSQL migrations
 
-Run commands from the repository root. If you do not already have a local
-`.env`, copy the example; keep `.env` local and never commit it:
+Apply migrations from the repository root with `DATABASE_URL` set to the
+intended PostgreSQL database:
 
 ```powershell
-Copy-Item .env.example .env
+.\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
 ```
 
-Install the backend requirements into the existing repository virtual
-environment:
+The migrations are:
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-```
+| Revision | Changes |
+| --- | --- |
+| `0001_initial_pg` | Creates the PostgreSQL DHARA tables and enables the `vector` extension. |
+| `0002_postgresql_lexical_search` | Adds `document_chunks.search_vector` as `tsvector`, populates it for existing rows, maintains it with a text-update trigger, and creates a GIN index. |
+| `0003_pgvector_embedding_vector` | Adds nullable `document_chunks.embedding_vector` using `Vector(384)`. It preserves existing data and does not populate vectors. |
 
-Settings are read from the repository-root `.env`. Relevant names include:
+The migration's `search_vector` population is a lexical-search setup step; it
+is separate from embedding backfill. `init_db()` is SQLite-only and must not be
+used to create or alter the PostgreSQL schema.
 
-| Setting | Purpose | Default |
-| --- | --- | --- |
-| `API_CORS_ORIGINS` | Explicit browser origins; JSON array, no wildcard | `[]` |
-| `CRAWLER_SQLITE_PATH` | SQLite corpus path | `data/crawl/dhara_crawl.db` |
-| `EMBEDDING_MODEL_PATH` | Local E5 model directory | `data/models/multilingual-e5-small` |
-| `LLM_OLLAMA_BASE_URL` | Local Ollama endpoint; loopback HTTP only | `http://127.0.0.1:11434` |
-| `LLM_OLLAMA_MODEL` | Locally installed Ollama model name | `qwen3.5:4b-q4_K_M` |
-| `LLM_OLLAMA_TIMEOUT_SECONDS` | Ollama request timeout | `120.0` |
+## Retrieval
 
-Configure CORS with the exact origin shown by the frontend development server.
-For example, if Vite reports `http://localhost:5173`, use:
+- **PostgreSQL lexical retrieval** searches the trigger-maintained
+  `tsvector` using parameterized `plainto_tsquery('simple', ...)` and ranks
+  matches with `ts_rank_cd`. The `simple` configuration tokenizes across
+  scripts but is not a Hindi/Hinglish linguistic analyzer.
+- **PostgreSQL vector retrieval** embeds the query with the configured E5
+  embedder, then orders matching, non-null 384-dimensional vectors by pgvector
+  cosine distance. It filters by the configured embedding model and dimension.
+- **Hybrid retrieval** runs lexical and vector retrieval for the same query and
+  combines their ranked results. By default each result list requests five
+  candidates.
+- **Reciprocal Rank Fusion (RRF)** adds `1 / (rrf_k + rank)` for each retriever
+  in which a chunk appears. The default `rrf_k` is `60`. Duplicate chunk IDs
+  within a retriever are discarded; overlapping results are fused by chunk ID
+  and sorted by RRF score, best contributing rank, then chunk ID.
+- Retrieved chunks retain source URL, canonical URL, title, section/page
+  details, content hash, and fetch time. PostgreSQL lexical `ts_rank_cd` is
+  kept distinct from the public BM25 score field.
 
-```dotenv
-API_CORS_ORIGINS=["http://localhost:5173"]
-```
+If either half of PostgreSQL hybrid retrieval fails, the hybrid operation
+raises an error rather than silently switching to SQLite.
 
-The frontend scaffold has a Vite `dev` script but no Vite configuration fixing
-its host or port. Use the actual origin printed by Vite. `localhost` and
-`127.0.0.1` are different browser origins and must be listed separately if both
-are used. Do not add a wildcard origin. The frontend API base URL is configured
-separately as `VITE_API_BASE_URL` in the root example environment file.
+## ChatService
 
-### Local E5 model setup
+`ChatService` accepts only `sqlite` and `postgresql` database runtimes; a
+missing or unsupported runtime is rejected. For each request, it:
 
-Passage indexing and vector search require local files for
-`intfloat/multilingual-e5-small` (approximately 500 MB). Downloading is an
-explicit setup action; normal application requests do not download the model:
+1. Runs hybrid retrieval with the bound runtime.
+2. Loads source metadata using that same runtime.
+3. Builds evidence and validates citation provenance against the configured
+   host allowlist.
+4. Generates a structured answer using the configured provider (Ollama by
+   default).
+5. Verifies claims against the prepared evidence, returning only accepted
+   claims and their citations.
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-.\.venv\Scripts\hf.exe download intfloat/multilingual-e5-small config.json model.safetensors tokenizer.json tokenizer_config.json special_tokens_map.json sentencepiece.bpe.model --local-dir data\models\multilingual-e5-small
-```
+No evidence, invalid provenance, or insufficiently supported claims result in
+abstention. Providers are closed after each request. The API does not expose
+the unchecked generated draft.
 
-The indexer can be run from the backend directory after the required local data
-and model are available:
+## Embedding vector backfill
+
+`app.retrieval.vector_backfill` copies existing, valid E5 embeddings from
+`document_chunks.embedding_json` into PostgreSQL's nullable
+`embedding_vector` column. It does **not** generate embeddings, ingest documents,
+or migrate the crawler/indexer. It requires an already-migrated PostgreSQL
+schema with pgvector enabled and the legacy JSON embedding fields populated.
+It is not run automatically at application startup.
+
+Before running it, verify that `DHARA_BACKFILL_DATABASE_URL` selects the exact
+intended PostgreSQL database. The utility checks that its target is PostgreSQL,
+but does not independently confirm that the target is separate from the
+application database. Do not point it at a production or application database
+unless that is explicitly intended and approved.
+
+Set `DHARA_BACKFILL_DATABASE_URL` through a secure local environment mechanism,
+then run from the repository root:
 
 ```powershell
 Set-Location backend
-..\.venv\Scripts\python.exe -m app.ingestion.indexer
+..\.venv\Scripts\python.exe -m app.retrieval.vector_backfill --batch-size 100
 ```
 
-Do not run the indexer against a database unless that is the intended target.
+The utility validates model ID, dimension, numeric values, finiteness, and
+normalization before writing. It processes bounded transactions (default batch
+size: 100), updates only rows whose vector column is null, and preserves the
+JSON source fields. Successfully populated rows are skipped on subsequent
+runs, so interrupted runs can be resumed and rerunning does not overwrite
+existing vectors. The output contains aggregate counts and skip reasons, not
+document or vector contents. Invalid legacy embeddings are skipped, not
+recomputed.
 
-## Start the API
+## Database environment variables
 
-From the repository root, run:
+| Variable | Use |
+| --- | --- |
+| `DATABASE_URL` | Application database URL. Supports explicit SQLite or PostgreSQL for non-production app use; production requires PostgreSQL. Alembic migrations use this variable and require PostgreSQL. |
+| `DHARA_TEST_POSTGRES_URL` | Dedicated PostgreSQL integration-test database only. Never use the application database. |
+| `DHARA_BACKFILL_DATABASE_URL` | Explicitly selected PostgreSQL database for the standalone vector-backfill utility. Verify the target before invoking it. |
+
+Do not commit environment files or put credentials in documentation, command
+history, or test fixtures.
+
+## Installation and local setup
+
+Use the repository-root `.venv` with Python 3.11.9. If a local `.env` does not
+exist, copy the example without overwriting an existing file:
+
+```powershell
+if (-not (Test-Path .env)) {
+    Copy-Item .env.example .env
+}
+```
+
+Install runtime and test dependencies from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+```
+
+For local PostgreSQL, the Compose file publishes port `5433` on loopback and
+maps it to the container's PostgreSQL port. Configure the private
+`DATABASE_URL` in `.env` to match that mapping. Start the database and apply
+the migrations using the command in [PostgreSQL migrations](#postgresql-migrations).
+
+The crawler and indexer use `CRAWLER_SQLITE_PATH` (default
+`data/crawl/dhara_crawl.db`). The local E5 model path is
+`EMBEDDING_MODEL_PATH` (default `data/models/multilingual-e5-small`); model
+loading uses local files and does not download them. Chat generation requires
+the configured Ollama service and model to be available.
+
+Start the API from the repository root:
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-The import path is `app.main:app`; the application factory is
-`app.main:create_app`. The command binds only to loopback. Uvicorn owns the
-server process, and the app lifespan closes an application service if it owns a
-long-lived closeable resource. `ChatService` creates and closes its provider
-per chat request.
+## Testing
 
-## Endpoints
-
-### Health
-
-```powershell
-Invoke-RestMethod -Method Get -Uri http://127.0.0.1:8000/health
-```
-
-Expected response:
-
-```json
-{"status":"ok"}
-```
-
-### Chat
-
-```powershell
-$body = @{ query = "What does the available evidence say?"; requested_language = "auto" } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/v1/chat -ContentType "application/json" -Body $body
-```
-
-The response follows `ChatResponse`, containing `verification` and `evidence`.
-Use `verification.answer` as the final answer; `rejected_claims`,
-`unresolved_claims`, and other verification details are audit fields. If
-verification cannot support an answer, the response contains an abstention.
-The API does not return the raw generated `AnswerResponse` as its final answer.
-
-Interactive Swagger UI: <http://127.0.0.1:8000/docs>
-
-OpenAPI JSON: <http://127.0.0.1:8000/openapi.json>
-
-## Tests and checks
-
-From the repository root:
+Run the backend suite from the repository root:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest backend\tests -q
-.\.venv\Scripts\python.exe -m compileall -q backend\app backend\tests
-git diff --check
 ```
 
-Backend tests are designed to run offline; they do not require a live bank
-website or a running Ollama model.
+The ordinary unit tests use offline fixtures and do not require live AU Bank
+access, Ollama, or PostgreSQL. To enable PostgreSQL integration tests, set
+`DHARA_TEST_POSTGRES_URL` in the test process environment to a dedicated
+PostgreSQL test database before pytest collection. Never substitute
+`DATABASE_URL`.
 
-## Known limitations
+PostgreSQL integration coverage is in:
 
-- A local SQLite corpus and local E5 model are required for retrieval. Their
-  presence does not imply that live AU Bank pages have been indexed.
-- Chat inference requires the configured Ollama model to be installed locally.
-  Real Ollama inference has not been validated here; unavailable provider
-  services are reported as errors rather than successful answers.
-- Claim verification is model-assisted and is not a guarantee of semantic
-  correctness or truth.
-- `/health` reports process liveness, not readiness of SQLite, embeddings, or
-  Ollama.
-- CORS allows no browser origins by default. Configure each development or
-  deployment origin explicitly before browser clients call the API.
+- `tests/test_postgresql_lexical.py` — migrations, PostgreSQL lexical and hybrid
+  retrieval, and PostgreSQL ChatService integration.
+- `tests/test_postgresql_vector_retrieval.py` — pgvector query and result
+  integration.
+- `tests/test_postgresql_vector_backfill.py` — backfill writes, batching,
+  idempotency, and failure handling.
+
+These modules skip tests marked as PostgreSQL-required when
+`DHARA_TEST_POSTGRES_URL` is unset. The lexical and vector-retrieval fixtures
+require a PostgreSQL database name containing `test`, compare the target with
+the configured application database, and upgrade the test database to the
+current Alembic head. The backfill integration fixture requires the existing
+`dhara_phase2c2_test` database with the DHARA tables and pgvector extension
+already present; it does not run migrations. Test rows use synthetic markers
+and are removed individually.
+
+## API
+
+`GET /health` returns `{"status":"ok"}` for process liveness only; it does not
+check database or model readiness.
+
+`POST /api/v1/chat` accepts an `AnswerRequest` with `query`,
+`requested_language` (`auto`, `english`, `hindi`, or `hinglish`), and
+`max_output_tokens`. It returns a `ChatResponse` with two top-level fields:
+
+- `verification`: answer status, verified answer, accepted claims, citations,
+  and verification audit details.
+- `evidence`: evidence-bundle status, provenance-bearing evidence items,
+  citations, and any abstention details.
+
+The raw, unverified generation result is not returned as the answer. Request
+validation failures use HTTP 422; raised database, retrieval, generation, or
+verification availability errors use 503; orchestration contract failures use
+502; unexpected failures use a sanitized 500 response. A verifier failure can
+also be returned as a fail-closed `verification_failed` ChatResponse. Internal
+exception text, request contents, and tracebacks are not returned in HTTP
+error details.
+
+Interactive API documentation is available at `/docs`; the OpenAPI document is
+at `/openapi.json`.
+
+## Security and limitations
+
+- By default, the crawler restricts eligible URLs to its configured host
+  allowlist and evaluates URL scope and `robots.txt` rules. Do not bypass
+  robots directives, authentication, Cloudflare challenges, or other access
+  controls. The `--no-fetch-robots` option is only appropriate when supplying
+  a local robots file; do not use it to circumvent site policy. Access-denied
+  and Cloudflare challenge responses are recorded as blocked; the crawler
+  does not attempt to evade them.
+- AU Bank crawling access has not yet been granted. This repository does not
+  claim that actual AU Bank policy documents have been crawled, indexed, or
+  validated.
+- Test fixtures are synthetic engineering data, not real AU Bank pages,
+  policies, rates, or other banking facts.
+- Crawler and indexer persistence remains SQLite-based. PostgreSQL ingestion
+  and indexing integration is pending.
+- PostgreSQL `simple` lexical search is not a Hindi/Hinglish linguistic
+  analyzer. Retrieval quality must be evaluated using an authorized corpus.
+- Claim verification is model-assisted and does not guarantee semantic
+  correctness or truth. Chat generation requires the configured local Ollama
+  service/model; model availability or response quality is not guaranteed.
+- CORS allows no browser origins by default. Configure exact client origins;
+  wildcard origins are not supported.

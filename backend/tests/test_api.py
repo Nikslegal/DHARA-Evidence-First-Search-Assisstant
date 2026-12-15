@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from app.core.config import Settings
 from app.database.runtime import DatabaseRuntime
 from app.database.session import create_db_engine, create_session_factory
 from app.generation import AnswerProviderError
+from app.llm import GenerationRequest, GenerationResult
 from app.main import create_app
 from app.retrieval.hybrid_engine import HybridRetrievalError
 from app.schemas.answer import AnswerRequest
@@ -335,24 +337,117 @@ def test_chat_without_database_returns_clear_unavailable_response() -> None:
     }
 
 
-def test_postgresql_chat_returns_explicit_unavailable_status_without_sqlite_fallback() -> None:
+def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> None:
     engine = create_db_engine(
         "postgresql+psycopg://dhara:unused@example.invalid:5432/dhara"
     )
+    database = DatabaseRuntime(engine, create_session_factory(engine))
+    calls: list[tuple[str, DatabaseRuntime]] = []
+
+    class FakeProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.closed = False
+
+        async def generate(self, request: GenerationRequest) -> GenerationResult:
+            self.calls += 1
+            payload = json.loads(request.messages[-1].content.split("\n", 1)[1])
+            if self.calls == 1:
+                evidence_id = payload["evidence"][0]["evidence_id"]
+                result = {
+                    "status": "answered",
+                    "language": "english",
+                    "abstention_reason": None,
+                    "claims": [{
+                        "claim_id": "c1",
+                        "text": "The fixture contains a synthetic statement.",
+                        "evidence_ids": [evidence_id],
+                    }],
+                }
+            else:
+                evidence_id = next(
+                    item["evidence_id"]
+                    for item in payload["evidence"]
+                    if item["cited_for_claim"]
+                )
+                result = {
+                    "status": "supported",
+                    "explanation": "Synthetic assessment.",
+                    "supporting_evidence_ids": [evidence_id],
+                    "contradicting_evidence_ids": [],
+                    "supporting_quotes": [],
+                }
+            return GenerationResult(text=json.dumps(result), model="fake")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    provider = FakeProvider()
+
+    def retrieve(_query: str, *, top_k: int, database: DatabaseRuntime):
+        calls.append(("retrieve", database))
+        assert top_k == 5
+        return [
+            HybridRetrievedChunk(
+                chunk_id=2,
+                document_id=3,
+                chunk_index=0,
+                text="Synthetic fixture statement.",
+                source_url="https://au.bank.in/fixture",
+                canonical_url="https://au.bank.in/fixture",
+                title="Synthetic fixture",
+                category="fixture",
+                section_heading=None,
+                page_number=None,
+                content_sha256="b" * 64,
+                fetched_at=datetime(2025, 1, 1, tzinfo=UTC),
+                bm25_rank=1,
+                vector_rank=1,
+                bm25_score=-0.4,
+                vector_score=0.8,
+                rrf_score=0.03,
+            )
+        ]
+
+    def load_metadata(document_ids, *, database: DatabaseRuntime):
+        calls.append(("metadata", database))
+        assert document_ids == (3,)
+        return {}
+
     try:
         service = ChatService(
-            database=DatabaseRuntime(engine, create_session_factory(engine))
+            database=database,
+            provider_factory=lambda: provider,
+            retriever=retrieve,
+            metadata_loader=load_metadata,
         )
         with TestClient(
             create_app(settings=Settings(_env_file=None), chat_service=service)
         ) as client:
             response = client.post(
                 "/api/v1/chat",
-                json={"query": "Do not fall back to SQLite"},
+                json={"query": "What does the fixture state?"},
             )
-        assert response.status_code == 503
-        assert response.json() == {
-            "detail": "PostgreSQL chat retrieval is not implemented in this phase."
-        }
+        assert response.status_code == 200
+        body = response.json()
+        assert body["verification"]["status"] == "verified"
+        assert body["verification"]["answer"]["status"] == "answered"
+        assert (
+            body["verification"]["answer"]["claims"][0]["support_status"]
+            == "supported"
+        )
+        assert body["evidence"]["status"] == "prepared"
+        assert body["evidence"]["evidence"][0]["chunk_id"] == 2
+        assert (
+            body["evidence"]["evidence"][0]["source_url"]
+            == "https://au.bank.in/fixture"
+        )
+        assert len(body["evidence"]["citations"]) == 1
+        assert "answer" not in body
+        assert provider.calls == 2
+        assert provider.closed
+        assert [name for name, _ in calls] == ["retrieve", "metadata"]
+        assert calls[0][1] is database
+        assert calls[1][1] is database
     finally:
         engine.dispose()

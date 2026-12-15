@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import TSVECTOR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from pgvector.sqlalchemy import Vector
 
 from app.models.crawl import Base
 
@@ -60,6 +61,9 @@ class DocumentChunk(Base):
     embedding_model: Mapped[str | None] = mapped_column(String(256), nullable=True)
     embedding_dim: Mapped[int | None] = mapped_column(Integer, nullable=True)
     embedding_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    embedding_vector: Mapped[list[float] | None] = mapped_column(
+        Vector(384).with_variant(Text(), "sqlite"), nullable=True
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

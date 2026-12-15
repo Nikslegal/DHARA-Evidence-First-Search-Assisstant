@@ -90,9 +90,9 @@ class ChatService:
             raise DatabaseUnavailableError(
                 "Chat requests require an explicitly configured database."
             )
-        if database.dialect != "sqlite":
+        if database.dialect not in {"sqlite", "postgresql"}:
             raise DatabaseUnavailableError(
-                "PostgreSQL chat retrieval is not implemented in this phase."
+                "Chat requests require a supported database backend."
             )
 
         chunks = await asyncio.to_thread(

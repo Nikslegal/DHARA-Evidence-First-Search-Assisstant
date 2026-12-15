@@ -7,8 +7,10 @@ database; fixture rows are uniquely named and removed individually.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -21,12 +23,28 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.engine import make_url
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.database.session import create_db_engine, create_session_factory
+import app.evidence.engine as evidence_engine
+import app.evidence.source_metadata as source_metadata_module
+from app.evidence.source_metadata import load_source_metadata
+from app.llm import GenerationRequest, GenerationResult
 from app.models.chunks import DocumentChunk
 from app.models.crawl import CrawlUrlState, CrawledDocument
-from app.retrieval.engine import search_chunks, search_chunks_postgresql_with_scores
+from app.retrieval.engine import (
+    _postgresql_query_terms,
+    search_chunks,
+    search_chunks_postgresql_with_scores,
+)
+import app.retrieval.hybrid_engine as hybrid_engine
+from app.retrieval.embeddings import EXPECTED_DIMENSION, MODEL_ID
+from app.retrieval.hybrid_engine import HybridRetrievalError, search_chunks_hybrid
+import app.retrieval.vector_engine as vector_engine
+from app.retrieval.vector_engine import search_chunks_by_vector
+from app.schemas.answer import AnswerRequest
+from app.schemas.retrieval import HybridRetrievedChunk
+from app.services.chat import ChatService
 
 
 _TEST_DATABASE_URL = os.environ.get("DHARA_TEST_POSTGRES_URL")
@@ -34,6 +52,73 @@ _REQUIRES_POSTGRES = pytest.mark.skipif(
     not _TEST_DATABASE_URL,
     reason="set DHARA_TEST_POSTGRES_URL to enable isolated PostgreSQL integration tests",
 )
+
+
+def test_postgresql_tokenizer_preserves_dependent_vowel_signs() -> None:
+    assert _postgresql_query_terms("कृत्रिम परीक्षण") == ["कृत्रिम", "परीक्षण"]
+
+
+def test_postgresql_tokenizer_preserves_devanagari_conjuncts_and_virama() -> None:
+    assert _postgresql_query_terms("क्षेत्र बैंक") == ["क्षेत्र", "बैंक"]
+    # ZWJ may occur after virama in valid conjunct spellings; retain it in-token.
+    assert _postgresql_query_terms("क्\u200dषेत्र") == ["क्\u200dषेत्र"]
+
+
+def test_postgresql_tokenizer_preserves_hinglish_order_and_deduplicates() -> None:
+    assert _postgresql_query_terms("बैंक account खाते account") == [
+        "बैंक",
+        "account",
+        "खाते",
+    ]
+
+
+def test_postgresql_tokenizer_keeps_existing_english_tokenization() -> None:
+    assert _postgresql_query_terms("Alpha_beta alpha-beta 123 alpha") == [
+        "Alpha",
+        "beta",
+        "alpha",
+        "123",
+    ]
+
+
+def test_postgresql_search_binds_complete_hindi_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_db_engine(
+        "postgresql+psycopg://fixture:never-print@example.invalid:5432/dhara_test"
+    )
+    captured: dict[str, object] = {}
+
+    class EmptyResult:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+    class FakeSession:
+        def execute(self, statement, parameters):
+            captured["sql"] = str(statement)
+            captured["parameters"] = parameters
+            return EmptyResult()
+
+    @contextmanager
+    def fake_session():
+        yield FakeSession()
+
+    monkeypatch.setattr(DatabaseRuntime, "session", lambda _self: fake_session())
+    database = DatabaseRuntime(engine, create_session_factory(engine))
+    try:
+        assert search_chunks_postgresql_with_scores(
+            "कृत्रिम परीक्षण", database=database
+        ) == []
+        assert captured["parameters"] == {
+            "query": "कृत्रिम परीक्षण",
+            "top_k": 5,
+        }
+        assert ":query" in captured["sql"]
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture(scope="module")
@@ -261,3 +346,458 @@ def test_postgresql_runtime_transaction_rolls_back_failed_fixture_write(
 
     with database.session() as session:
         assert session.get(CrawlUrlState, normalized_url) is None
+
+
+class _HybridQueryEmbedder:
+    model_id = MODEL_ID
+    dimension = EXPECTED_DIMENSION
+
+    def __init__(self, vector: list[float] | None) -> None:
+        self.vector = vector
+
+    def embed_query(self, _query: str) -> list[float] | None:
+        return self.vector
+
+
+def _hybrid_vector(first: float = 1.0) -> list[float]:
+    return [first, *([0.0] * (EXPECTED_DIMENSION - 1))]
+
+
+def _create_hybrid_fixture(database: DatabaseRuntime, marker: str) -> tuple[str, int, list[int]]:
+    normalized_url = f"https://fixture.invalid/postgresql-hybrid/{marker}"
+    now = datetime.now(UTC)
+    content_hash = hashlib.sha256(marker.encode("utf-8")).hexdigest()
+    chunk_ids: list[int] = []
+    with database.transaction() as session:
+        session.add(
+            CrawlUrlState(
+                normalized_url=normalized_url,
+                original_url=normalized_url,
+                category="fixture",
+                sitemap_source="synthetic-test-fixture",
+                status="success",
+            )
+        )
+        document = CrawledDocument(
+            normalized_url=normalized_url,
+            source_url=normalized_url,
+            final_url=normalized_url,
+            canonical_url=normalized_url,
+            category="fixture",
+            content_type="text/plain",
+            title="Synthetic hybrid fixture; not bank content",
+            headings_json="[]",
+            extracted_text="Synthetic hybrid fixture text only.",
+            extractor_used="test-fixture",
+            word_count=6,
+            content_sha256=content_hash,
+            fetched_at=now,
+        )
+        session.add(document)
+        session.flush()
+        entries = [
+            (f"fixturelex {marker} overlap", _hybrid_vector()),
+            (f"fixturelex {marker} lexical-only", None),
+            ("vector-only synthetic content", _hybrid_vector()),
+            (f"fixturelex {marker} lexical-other", None),
+        ]
+        for index, (text, vector) in enumerate(entries):
+            chunk = DocumentChunk(
+                document_id=document.id,
+                chunk_index=index,
+                chunk_hash=hashlib.sha256(f"{marker}:{index}".encode()).hexdigest(),
+                text=text,
+                token_count=len(text.split()),
+                char_count=len(text),
+                source_url=normalized_url,
+                canonical_url=normalized_url,
+                title="Synthetic hybrid fixture; not bank content",
+                category="fixture",
+                section_heading="Synthetic fixture section",
+                page_number=None,
+                content_sha256=content_hash,
+                fetched_at=now,
+                embedding_model=MODEL_ID if vector is not None else None,
+                embedding_dim=EXPECTED_DIMENSION if vector is not None else None,
+                embedding_vector=vector,
+            )
+            session.add(chunk)
+            session.flush()
+            chunk_ids.append(chunk.id)
+        document_id = document.id
+    return normalized_url, document_id, chunk_ids
+
+
+def _remove_hybrid_fixture(
+    database: DatabaseRuntime, normalized_url: str, document_id: int
+) -> None:
+    with database.transaction() as session:
+        document = session.get(CrawledDocument, document_id)
+        if document is not None:
+            session.delete(document)
+        url_state = session.get(CrawlUrlState, normalized_url)
+        if url_state is not None:
+            session.delete(url_state)
+
+
+class _DeterministicChatProvider:
+    def __init__(self, claim_text: str) -> None:
+        self.claim_text = claim_text
+        self.calls = 0
+        self.closed = False
+
+    async def generate(self, request: GenerationRequest) -> GenerationResult:
+        self.calls += 1
+        payload = json.loads(request.messages[-1].content.split("\n", 1)[1])
+        if self.calls == 1:
+            evidence_id = payload["evidence"][0]["evidence_id"]
+            response = {
+                "status": "answered",
+                "language": "english",
+                "abstention_reason": None,
+                "claims": [{
+                    "claim_id": "synthetic-claim",
+                    "text": self.claim_text,
+                    "evidence_ids": [evidence_id],
+                }],
+            }
+        else:
+            evidence_id = next(
+                item["evidence_id"]
+                for item in payload["evidence"]
+                if item["cited_for_claim"]
+            )
+            response = {
+                "status": "supported",
+                "explanation": "Deterministic synthetic test assessment.",
+                "supporting_evidence_ids": [evidence_id],
+                "contradicting_evidence_ids": [],
+                "supporting_quotes": [],
+            }
+        return GenerationResult(
+            text=json.dumps(response),
+            model="synthetic-postgresql-test-provider",
+        )
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _install_sqlite_fallback_sentinels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[str]:
+    invoked: list[str] = []
+
+    def forbidden(name: str):
+        def fail(*_args, **_kwargs):
+            invoked.append(name)
+            raise AssertionError(f"SQLite fallback was invoked: {name}")
+
+        return fail
+
+    monkeypatch.setattr(
+        hybrid_engine,
+        "search_chunks_with_scores",
+        forbidden("hybrid_engine.search_chunks_with_scores"),
+    )
+    monkeypatch.setattr(
+        vector_engine,
+        "create_sqlite_engine",
+        forbidden("vector_engine.create_sqlite_engine"),
+    )
+    monkeypatch.setattr(
+        source_metadata_module.sqlite3,
+        "connect",
+        forbidden("source_metadata.sqlite3.connect"),
+    )
+    return invoked
+
+
+@_REQUIRES_POSTGRES
+def test_postgresql_hybrid_fuses_real_retrievers_and_preserves_contract(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = uuid4().hex
+    normalized_url, document_id, ids = _create_hybrid_fixture(database, marker)
+    configured = type(
+        "ConfiguredEmbedding",
+        (),
+        {"planned_embedding_model": MODEL_ID, "planned_embedding_dim": EXPECTED_DIMENSION},
+    )()
+    monkeypatch.setattr(hybrid_engine, "get_settings", lambda: configured)
+    lexical_limits: list[int] = []
+    vector_limits: list[int] = []
+
+    def lexical(query: str, *, top_k: int, database: DatabaseRuntime):
+        lexical_limits.append(top_k)
+        results = search_chunks_postgresql_with_scores(
+            query, top_k=top_k, database=database
+        )
+        return [*results, results[0]] if results else results
+
+    def vector(query: str, *, top_k: int, database: DatabaseRuntime, embedder):
+        vector_limits.append(top_k)
+        results = search_chunks_by_vector(
+            query, top_k=top_k, database=database, embedder=embedder
+        )
+        return [*results, results[0]] if results else results
+
+    try:
+        query = f"fixturelex {marker}"
+        results = search_chunks_hybrid(
+            query,
+            top_k=5,
+            rrf_k=60,
+            database=database,
+            bm25_retriever=lexical,
+            vector_retriever=vector,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+
+        assert [item.chunk_id for item in results] == ids
+        assert all(isinstance(item, HybridRetrievedChunk) for item in results)
+        overlap, lexical_only, vector_only, lexical_other = results
+        assert (overlap.bm25_rank, overlap.vector_rank) == (1, 1)
+        assert overlap.rrf_score == pytest.approx(2 / 61)
+        assert lexical_only.bm25_rank == 2 and lexical_only.vector_rank is None
+        assert lexical_only.bm25_score is None
+        assert lexical_only.rrf_score == pytest.approx(1 / 62)
+        assert vector_only.bm25_rank is None and vector_only.vector_rank == 2
+        assert vector_only.rrf_score == pytest.approx(1 / 62)
+        assert lexical_other.bm25_rank == 3 and lexical_other.vector_rank is None
+        assert lexical_other.rrf_score == pytest.approx(1 / 63)
+        assert len({item.chunk_id for item in results}) == len(results)
+        assert all(item.document_id == document_id for item in results)
+        assert all(item.source_url == normalized_url for item in results)
+        assert all(item.canonical_url == normalized_url for item in results)
+        assert all(item.content_sha256 == hashlib.sha256(marker.encode()).hexdigest() for item in results)
+        assert lexical_limits == [5] and vector_limits == [5]
+
+        limited = search_chunks_hybrid(
+            query,
+            top_k=2,
+            database=database,
+            bm25_retriever=lexical,
+            vector_retriever=vector,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+        assert [item.chunk_id for item in limited] == ids[:2]
+        assert lexical_limits[-1] == vector_limits[-1] == 2
+        assert len(limited) == 2
+
+        lexical_only_results = search_chunks_hybrid(
+            query,
+            database=database,
+            embedder=_HybridQueryEmbedder(None),
+        )
+        assert lexical_only_results
+        assert all(item.vector_rank is None for item in lexical_only_results)
+
+        vector_only_results = search_chunks_hybrid(
+            f"unmatched {marker}",
+            database=database,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+        fixture_vector_only = [
+            item for item in vector_only_results if item.document_id == document_id
+        ]
+        assert fixture_vector_only
+        assert all(item.bm25_rank is None for item in fixture_vector_only)
+
+        assert search_chunks_hybrid(
+            f"unmatched {marker}",
+            database=database,
+            embedder=_HybridQueryEmbedder(None),
+        ) == []
+    finally:
+        _remove_hybrid_fixture(database, normalized_url, document_id)
+
+
+@_REQUIRES_POSTGRES
+def test_postgresql_chat_service_uses_real_retrieval_and_metadata(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = uuid4().hex
+    normalized_url, document_id, chunk_ids = _create_hybrid_fixture(database, marker)
+
+    try:
+        settings = Settings(
+            _env_file=None,
+            crawler_allowed_hosts=("fixture.invalid",),
+            planned_embedding_model=MODEL_ID,
+            planned_embedding_dim=EXPECTED_DIMENSION,
+        )
+        monkeypatch.setattr(hybrid_engine, "get_settings", lambda: settings)
+        monkeypatch.setattr(evidence_engine, "get_settings", lambda: settings)
+        sqlite_fallbacks = _install_sqlite_fallback_sentinels(monkeypatch)
+
+        calls: list[tuple[str, DatabaseRuntime]] = []
+        embedder = _HybridQueryEmbedder(_hybrid_vector())
+        provider = _DeterministicChatProvider(f"fixturelex {marker} overlap")
+
+        def retrieve(query: str, *, top_k: int, database: DatabaseRuntime):
+            calls.append(("retrieve", database))
+            return search_chunks_hybrid(
+                query,
+                top_k=top_k,
+                database=database,
+                embedder=embedder,
+            )
+
+        def metadata_loader(document_ids, *, database: DatabaseRuntime):
+            calls.append(("metadata", database))
+            return load_source_metadata(document_ids, database=database)
+
+        service = ChatService(
+            database=database,
+            provider_factory=lambda: provider,
+            retriever=retrieve,
+            metadata_loader=metadata_loader,
+        )
+        response = asyncio.run(
+            service.handle_chat(
+                AnswerRequest(
+                    query=f"fixturelex {marker}",
+                    requested_language="english",
+                )
+            )
+        )
+
+        assert database.dialect == "postgresql"
+        assert response.verification.status == "verified"
+        assert response.verification.answer.status == "answered"
+        assert response.evidence.status == "prepared"
+        assert response.evidence.citations
+        assert response.evidence.evidence
+        assert response.evidence.evidence[0].document_id == document_id
+        assert response.evidence.evidence[0].chunk_id in chunk_ids
+        assert response.evidence.evidence[0].source_url == normalized_url
+        assert response.evidence.evidence[0].canonical_url == normalized_url
+        assert response.evidence.evidence[0].text == f"fixturelex {marker} overlap"
+        assert response.evidence.citations[0].url == normalized_url
+        assert provider.calls == 2
+        assert provider.closed
+        assert [name for name, _ in calls] == ["retrieve", "metadata"]
+        assert calls[0][1] is database
+        assert calls[1][1] is database
+        assert sqlite_fallbacks == []
+    finally:
+        _remove_hybrid_fixture(database, normalized_url, document_id)
+
+
+@_REQUIRES_POSTGRES
+def test_postgresql_chat_service_abstains_on_empty_retrieval(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = uuid4().hex
+    normalized_url, document_id, _chunk_ids = _create_hybrid_fixture(database, marker)
+
+    try:
+        settings = Settings(
+            _env_file=None,
+            crawler_allowed_hosts=("fixture.invalid",),
+            planned_embedding_model=MODEL_ID,
+            planned_embedding_dim=EXPECTED_DIMENSION,
+        )
+        monkeypatch.setattr(hybrid_engine, "get_settings", lambda: settings)
+        monkeypatch.setattr(evidence_engine, "get_settings", lambda: settings)
+        sqlite_fallbacks = _install_sqlite_fallback_sentinels(monkeypatch)
+
+        calls: list[tuple[str, DatabaseRuntime]] = []
+        provider = _DeterministicChatProvider("No evidence should be generated.")
+
+        def retrieve(query: str, *, top_k: int, database: DatabaseRuntime):
+            calls.append(("retrieve", database))
+            return search_chunks_hybrid(
+                query,
+                top_k=top_k,
+                database=database,
+                embedder=_HybridQueryEmbedder(None),
+            )
+
+        def metadata_loader(document_ids, *, database: DatabaseRuntime):
+            calls.append(("metadata", database))
+            return load_source_metadata(document_ids, database=database)
+
+        service = ChatService(
+            database=database,
+            provider_factory=lambda: provider,
+            retriever=retrieve,
+            metadata_loader=metadata_loader,
+        )
+        response = asyncio.run(
+            service.handle_chat(
+                AnswerRequest(
+                    query=f"dharaempty{uuid4().hex}",
+                    requested_language="english",
+                )
+            )
+        )
+
+        assert database.dialect == "postgresql"
+        assert response.verification.status == "abstained"
+        assert response.verification.answer.status == "abstained"
+        assert response.evidence.status == "no_retrieval_results"
+        assert response.evidence.evidence == ()
+        assert response.evidence.citations == ()
+        assert provider.calls == 0
+        assert provider.closed
+        assert [name for name, _ in calls] == ["retrieve", "metadata"]
+        assert calls[0][1] is database
+        assert calls[1][1] is database
+        assert sqlite_fallbacks == []
+    finally:
+        _remove_hybrid_fixture(database, normalized_url, document_id)
+
+
+@_REQUIRES_POSTGRES
+@pytest.mark.parametrize("failed_retriever", ["lexical", "vector"])
+def test_postgresql_hybrid_failures_are_wrapped_without_sqlite_fallback(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_retriever: str,
+) -> None:
+    configured = type(
+        "ConfiguredEmbedding",
+        (),
+        {"planned_embedding_model": MODEL_ID, "planned_embedding_dim": EXPECTED_DIMENSION},
+    )()
+    monkeypatch.setattr(hybrid_engine, "get_settings", lambda: configured)
+    fallback_called = False
+
+    def forbidden_sqlite(*_args, **_kwargs):
+        nonlocal fallback_called
+        fallback_called = True
+        raise AssertionError("SQLite retrieval must not be used for PostgreSQL")
+
+    monkeypatch.setattr(hybrid_engine, "search_chunks_with_scores", forbidden_sqlite)
+    if failed_retriever == "lexical":
+        def fail_lexical(*_args, **_kwargs):
+            raise DatabaseUnavailableError("synthetic PostgreSQL lexical failure")
+
+        monkeypatch.setattr(hybrid_engine, "search_chunks_postgresql_with_scores", fail_lexical)
+        expected_name = "Lexical"
+    else:
+        monkeypatch.setattr(
+            hybrid_engine,
+            "search_chunks_postgresql_with_scores",
+            lambda *_args, **_kwargs: [],
+        )
+
+        def fail_vector(*_args, **_kwargs):
+            raise DatabaseUnavailableError("synthetic PostgreSQL vector failure")
+
+        monkeypatch.setattr(hybrid_engine, "search_chunks_by_vector", fail_vector)
+        expected_name = "Vector"
+
+    with pytest.raises(HybridRetrievalError) as error:
+        search_chunks_hybrid(
+            "synthetic failure query",
+            database=database,
+            embedder=_HybridQueryEmbedder(_hybrid_vector()),
+        )
+    assert error.value.retriever == expected_name
+    assert fallback_called is False

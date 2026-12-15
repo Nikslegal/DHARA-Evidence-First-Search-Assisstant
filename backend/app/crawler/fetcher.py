@@ -13,6 +13,7 @@ import httpx
 
 from app.crawler.robots import RobotsDocument
 from app.crawler.sitemap import classify_url, evaluate_url_scope, normalize_url
+from app.crawler.url_policy import validate_request_url
 from app.schemas.crawl import FetchResult
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -115,7 +116,16 @@ def fetch_url(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> FetchResult:
     """Politely fetch a single permitted URL with safe redirects, 429 Retry-After, and SHA-256."""
+    raw_permitted, raw_reason = validate_request_url(url, allowed_hosts=allowed_hosts)
     norm_requested = normalize_url(url)
+    if not raw_permitted:
+        return FetchResult(
+            requested_url=norm_requested,
+            final_url=norm_requested,
+            outcome="skipped",
+            reason=raw_reason,
+            fetched_at=datetime.now(timezone.utc),
+        )
     permitted, reason = _check_url_permitted(
         norm_requested,
         allowed_hosts=allowed_hosts,
@@ -173,7 +183,21 @@ def fetch_url(
                             fetched_at=datetime.now(timezone.utc),
                         )
 
-                    next_url = normalize_url(urljoin(current_url, response.headers["location"]))
+                    raw_next_url = urljoin(current_url, response.headers["location"])
+                    raw_next_ok, raw_next_reason = validate_request_url(
+                        raw_next_url, allowed_hosts=allowed_hosts
+                    )
+                    next_url = normalize_url(raw_next_url)
+                    if not raw_next_ok:
+                        return FetchResult(
+                            requested_url=norm_requested,
+                            final_url=next_url,
+                            outcome="skipped",
+                            reason=f"redirect_blocked:{raw_next_reason}",
+                            http_status=response.status_code,
+                            retry_count=retries_used,
+                            fetched_at=datetime.now(timezone.utc),
+                        )
                     next_ok, next_reason = _check_url_permitted(
                         next_url,
                         allowed_hosts=allowed_hosts,

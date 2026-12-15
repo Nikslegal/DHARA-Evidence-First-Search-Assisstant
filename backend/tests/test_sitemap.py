@@ -290,18 +290,104 @@ def test_recursive_sitemap_discovery_cycles_dedup_and_reports(tmp_path: Path) ->
 
     csv_path = tmp_path / "sitemap_inventory.csv"
     json_path = tmp_path / "discovery_summary.json"
-    write_discovery_reports(
-        report,
-        inventory_csv_path=csv_path,
-        summary_json_path=json_path,
-    )
-
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
-        rows = list(csv.DictReader(f))
+    write_discovery_reports(report, inventory_csv_path=csv_path, summary_json_path=json_path)
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
     assert len(rows) == 11
-
     loaded_summary = json.loads(json_path.read_text(encoding="utf-8"))
     assert loaded_summary["urls"]["unique_eligible_urls_count"] == 6
+
+
+@respx.mock
+def test_sitemap_and_robots_allow_scoped_redirect_chains() -> None:
+    respx.get("https://www.au.bank.in/robots.txt").mock(
+        return_value=httpx.Response(302, headers={"location": "/robots-redirect.txt"})
+    )
+    respx.get("https://www.au.bank.in/robots-redirect.txt").mock(
+        return_value=httpx.Response(307, headers={"location": "/robots-v2.txt"})
+    )
+    respx.get("https://www.au.bank.in/robots-v2.txt").mock(
+        return_value=httpx.Response(200, text="Sitemap: https://www.au.bank.in/sitemap-a.xml")
+    )
+    respx.get("https://www.au.bank.in/sitemap-a.xml").mock(
+        return_value=httpx.Response(301, headers={"location": "/sitemap-redirect.xml"})
+    )
+    respx.get("https://www.au.bank.in/sitemap-redirect.xml").mock(
+        return_value=httpx.Response(308, headers={"location": "/sitemap-b.xml"})
+    )
+    respx.get("https://www.au.bank.in/sitemap-b.xml").mock(
+        return_value=httpx.Response(200, text=SITEMAP_PAGES_XML)
+    )
+
+    report = discover_sitemaps(
+        allowed_hosts={"www.au.bank.in"}, request_delay_seconds=0.0
+    )
+    assert report.robots.is_accessible
+    assert report.sitemaps_processed[0].final_url == "https://www.au.bank.in/sitemap-b.xml"
+    assert len(report.unique_urls) > 0
+
+
+@respx.mock
+def test_sitemap_redirect_to_unapproved_host_is_not_followed() -> None:
+    respx.get("https://www.au.bank.in/robots.txt").mock(
+        return_value=httpx.Response(200, text="Sitemap: https://www.au.bank.in/sitemap.xml")
+    )
+    respx.get("https://www.au.bank.in/sitemap.xml").mock(
+        return_value=httpx.Response(302, headers={"location": "https://attacker.invalid/s.xml"})
+    )
+    external = respx.get("https://attacker.invalid/s.xml").mock(return_value=httpx.Response(200))
+
+    report = discover_sitemaps(allowed_hosts={"www.au.bank.in"}, request_delay_seconds=0.0)
+    assert external.call_count == 0
+    assert report.sitemaps_processed[0].kind == "error"
+    assert "sitemap_redirect_blocked" in (report.sitemaps_processed[0].error or "")
+
+
+@respx.mock
+def test_sitemap_rejects_unsafe_scheme_and_robots_external_redirect() -> None:
+    respx.get("https://www.au.bank.in/robots.txt").mock(
+        return_value=httpx.Response(
+            200,
+            text="Sitemap: javascript:alert(1)\nSitemap: https://www.au.bank.in/sitemap.xml",
+        )
+    )
+    respx.get("https://www.au.bank.in/sitemap.xml").mock(
+        return_value=httpx.Response(200, text=SITEMAP_PAGES_XML)
+    )
+    report = discover_sitemaps(allowed_hosts={"www.au.bank.in"}, request_delay_seconds=0.0)
+    assert any(item["reason"] == "invalid_scheme" for item in report.skipped_sitemaps)
+
+
+@respx.mock
+def test_robots_external_redirect_fails_closed() -> None:
+    respx.get("https://www.au.bank.in/robots.txt").mock(
+        return_value=httpx.Response(302, headers={"location": "http://attacker.invalid/robots.txt"})
+    )
+    external = respx.get("http://attacker.invalid/robots.txt").mock(return_value=httpx.Response(200))
+    report = discover_sitemaps(allowed_hosts={"www.au.bank.in"}, request_delay_seconds=0.0)
+    assert external.call_count == 0
+    assert not report.robots.is_accessible
+
+
+@respx.mock
+def test_excluded_inventory_rejects_external_redirect(tmp_path: Path) -> None:
+    inventory = tmp_path / "inventory.csv"
+    inventory.write_text(
+        "normalized_url,eligible,exclusion_reasons,robots_allowed\n"
+        "https://www.au.bank.in/support/contact-us/help,false,excluded_by_scope,true\n",
+        encoding="utf-8",
+    )
+    respx.get("https://www.au.bank.in/robots.txt").mock(
+        return_value=httpx.Response(200, text="User-agent: *\nAllow: /")
+    )
+    respx.get("https://www.au.bank.in/support/contact-us/help").mock(
+        return_value=httpx.Response(302, headers={"location": "https://attacker.invalid/help"})
+    )
+    external = respx.get("https://attacker.invalid/help").mock(return_value=httpx.Response(200))
+    reviews = review_excluded_inventory_urls(inventory, request_delay_seconds=0.0)
+    assert external.call_count == 0
+    assert reviews[0].final_decision == "exclude"
+    assert reviews[0].decision_reason == "unsafe_redirect_blocked"
 
 
 @respx.mock
@@ -451,7 +537,10 @@ def test_exclusion_review_promotes_verified_public_and_keeps_uncertain_excluded(
         encoding="utf-8",
     )
 
-    # Mock only the 2 permitted support URLs; sensitive/disallowed URLs must never be fetched
+    respx.get("https://www.au.bank.in/robots.txt").mock(
+        return_value=httpx.Response(200, text="User-agent: *\nAllow: /")
+    )
+    # Mock the permitted robots policy and 2 support URLs; sensitive/disallowed URLs are skipped.
     respx.get("https://www.au.bank.in/support/contact-us/retail/profile").mock(
         return_value=httpx.Response(200, text="<html><title>Profile Help</title><body>FAQ</body></html>")
     )

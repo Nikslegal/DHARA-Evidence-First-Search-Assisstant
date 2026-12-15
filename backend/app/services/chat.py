@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 
 from app.evidence.engine import build_evidence_bundle
 from app.evidence.source_metadata import load_source_metadata
-from app.generation.engine import generate_answer
+from app.generation.engine import AnswerProviderError, generate_answer
 from app.llm import LLMProvider, OllamaChatProvider
 from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.retrieval.hybrid_engine import search_chunks_hybrid
@@ -109,7 +109,10 @@ class ChatService:
         )
         evidence = self._evidence_builder(chunks, source_metadata=source_metadata)
 
-        provider = self._provider_factory()
+        try:
+            provider = self._provider_factory()
+        except Exception as exc:
+            raise AnswerProviderError("The configured LLM provider is unavailable") from exc
         try:
             draft = await self._answer_generator(request, evidence, provider=provider)
             verification = await self._answer_verifier(

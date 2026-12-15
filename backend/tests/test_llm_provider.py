@@ -82,6 +82,7 @@ def test_successful_mocked_ollama_response_and_request_shape() -> None:
     payload = json.loads(seen[0].content)
     assert payload["model"] == "test-model"
     assert payload["stream"] is False
+    assert payload["format"] == "json"
     assert payload["messages"][-1] == {"role": "user", "content": "Synthetic question"}
     assert payload["options"] == {
         "temperature": 0.1,
@@ -258,14 +259,20 @@ def test_existing_settings_defaults_remain_and_ollama_settings_are_configurable(
     assert defaults.llm_ollama_base_url == "http://127.0.0.1:11434"
     assert defaults.llm_ollama_model == "qwen3.5:4b-q4_K_M"
     assert defaults.llm_ollama_timeout_seconds == 120.0
+    assert defaults.llm_answer_temperature == 0.1
+    assert defaults.llm_answer_top_p == 0.9
 
     configured = Settings(
         _env_file=None,
         llm_ollama_base_url="http://localhost:11435",
         llm_ollama_model="local-test-model",
         llm_ollama_timeout_seconds=17.0,
+        llm_answer_temperature=0.25,
+        llm_answer_top_p=0.8,
     )
     provider = OllamaChatProvider.from_settings(configured)
     assert provider.base_url == "http://localhost:11435"
     assert provider.model == "local-test-model"
     assert provider.timeout == 17.0
+    assert configured.llm_answer_temperature == 0.25
+    assert configured.llm_answer_top_p == 0.8

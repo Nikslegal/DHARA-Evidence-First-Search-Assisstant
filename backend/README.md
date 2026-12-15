@@ -107,6 +107,84 @@ No evidence, invalid provenance, or insufficiently supported claims result in
 abstention. Providers are closed after each request. The API does not expose
 the unchecked generated draft.
 
+## Local Ollama answer generation
+
+The backend uses Ollama's local `/api/chat` endpoint through the existing
+`httpx` dependency; it does not require an Ollama Python SDK. The adapter only
+allows `http://localhost` or `http://127.0.0.1`, disables redirects and
+environment proxies, requests JSON output, and maps connection, timeout,
+missing-model, HTTP, and malformed-response failures to sanitized API errors.
+There is no fallback answer when generation is unavailable.
+
+Install Ollama for Windows from [ollama.com/download/windows](https://ollama.com/download/windows).
+After installation, Ollama normally runs as a background application. In
+PowerShell, verify it with:
+
+```powershell
+ollama --version
+ollama list
+```
+
+No model is downloaded automatically. The configured default is
+`qwen3.5:4b-q4_K_M`; Ollama lists this quantization at about 3.3 GB. The Qwen
+3.5 family advertises support for 201 languages, but answer quality for
+Hindi/Hinglish and evidence-following should still be evaluated locally. Check
+available RAM/GPU before pulling it. To choose a different model, inspect the
+[Ollama model library](https://ollama.com/library) and select a model that can
+follow the JSON response format and supports the desired languages. After
+choosing a model, pull it explicitly, for example:
+
+```powershell
+ollama pull qwen3.5:4b-q4_K_M
+ollama run qwen3.5:4b-q4_K_M
+```
+
+Set these values in the ignored root `.env` (do not commit secrets):
+
+```dotenv
+LLM_OLLAMA_BASE_URL=http://127.0.0.1:11434
+LLM_OLLAMA_MODEL=qwen3.5:4b-q4_K_M
+LLM_OLLAMA_TIMEOUT_SECONDS=120
+LLM_ANSWER_TEMPERATURE=0.1
+LLM_ANSWER_TOP_P=0.9
+```
+
+`max_output_tokens` is set per chat request and bounded by the API schema.
+Temperature and top-p apply to answer drafting; claim verification uses its
+own deterministic settings. The model only receives the user query and
+validated evidence excerpts. Its claim references are resolved by the backend
+to retrieved evidence/citation IDs; the independent verifier decides which
+claims can appear in the final response.
+
+The adapter intentionally accepts loopback Ollama endpoints only, so run the
+API on the Windows host that runs Ollama. A Python container cannot reach the
+host's loopback endpoint through `host.docker.internal` under this restriction.
+For full chat retrieval, the Python environment also needs the configured local
+multilingual E5 embedding model at `EMBEDDING_MODEL_PATH`; the retrieval path
+uses Torch and Transformers to run it. The Ollama adapter itself adds no Python
+dependency.
+
+With Python 3.11 and the backend requirements installed, start the API and
+frontend in separate PowerShell windows. From the repository root:
+
+```powershell
+Set-Location C:\Users\nikhi\OneDrive\Desktop\DHARA-integration
+python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
+
+```powershell
+Set-Location C:\Users\nikhi\OneDrive\Desktop\DHARA-integration\frontend
+npm run dev
+```
+
+Set `VITE_API_BASE_URL=http://127.0.0.1:8000` for the frontend and configure
+that exact frontend origin in `API_CORS_ORIGINS`. The current frontend aborts
+chat requests after 30 seconds, while the backend allows up to 120 seconds per
+Ollama call and performs separate draft and verification calls. A slow local
+model can therefore exceed the browser timeout; adjust the frontend timeout if
+local inference routinely takes longer. No frontend change is made by this
+backend implementation.
+
 ## Embedding vector backfill
 
 `app.retrieval.vector_backfill` copies existing, valid E5 embeddings from

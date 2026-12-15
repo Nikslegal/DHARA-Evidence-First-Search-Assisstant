@@ -143,6 +143,7 @@ class OllamaChatProvider:
             "model": self.model,
             "messages": [message.model_dump() for message in request.messages],
             "stream": False,
+            "format": "json",
             "options": {
                 "temperature": request.temperature,
                 "top_p": request.top_p,

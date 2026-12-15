@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from app.crawler.url_policy import has_private_or_auth_path, validate_request_url
+
 
 @dataclass(frozen=True)
 class RobotsRule:
@@ -288,6 +290,8 @@ def fetch_robots_txt(
     user_agent: str,
     timeout: float = 20.0,
     client: httpx.Client | None = None,
+    allowed_hosts: set[str] | None = None,
+    max_redirects: int = 5,
 ) -> RobotsDocument:
     """Fetch and parse a robots.txt resource using httpx."""
     headers = {
@@ -297,11 +301,34 @@ def fetch_robots_txt(
     owns_client = client is None
     active_client = client or httpx.Client(
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
         headers=headers,
     )
     try:
-        response = active_client.get(robots_url, headers=headers)
+        hosts = {host.lower() for host in (allowed_hosts or {urlparse(robots_url).hostname or ""})}
+        current_url = robots_url
+        valid, reason = validate_request_url(current_url, allowed_hosts=hosts)
+        if valid and has_private_or_auth_path(current_url):
+            valid, reason = False, "authenticated_or_private_scope"
+        if not valid:
+            raise ValueError(f"robots_url_{reason}")
+        for redirect_count in range(max_redirects + 1):
+            response = active_client.get(current_url, headers=headers, follow_redirects=False)
+            if not response.is_redirect or "location" not in response.headers:
+                break
+            if redirect_count >= max_redirects:
+                raise ValueError("robots_too_many_redirects")
+            from urllib.parse import urljoin
+
+            next_url = urljoin(current_url, response.headers["location"])
+            valid, reason = validate_request_url(next_url, allowed_hosts=hosts)
+            if valid and has_private_or_auth_path(next_url):
+                valid, reason = False, "authenticated_or_private_scope"
+            if not valid:
+                raise ValueError(f"robots_redirect_blocked:{reason}")
+            current_url = next_url
+        else:  # pragma: no cover - loop exits through response or exception
+            raise ValueError("robots_too_many_redirects")
         content_type = response.headers.get("content-type")
         if 200 <= response.status_code < 300:
             return parse_robots_txt(
@@ -319,7 +346,7 @@ def fetch_robots_txt(
             raw_text="",
             error=None if response.status_code in (404, 410) else f"HTTP {response.status_code}",
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         return RobotsDocument(
             source_url=robots_url,
             final_url=robots_url,

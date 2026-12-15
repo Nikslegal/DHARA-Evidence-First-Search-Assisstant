@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError, field_validator
 
+from app.core.config import get_settings
 from app.evidence.engine import validate_prepared_evidence_bundle
 from app.llm.provider import GenerationRequest, GenerationResult, LLMProvider, LLMMessage
 from app.schemas.answer import (
@@ -343,12 +344,13 @@ async def generate_answer(
         )
     evidence_by_id, citations_by_id = validated
 
+    settings = get_settings()
     try:
         result = await provider.generate(
             GenerationRequest(
                 messages=_build_prompt(request, checked_bundle.evidence),
-                temperature=0.1,
-                top_p=0.9,
+                temperature=settings.llm_answer_temperature,
+                top_p=settings.llm_answer_top_p,
                 max_tokens=request.max_output_tokens,
             )
         )

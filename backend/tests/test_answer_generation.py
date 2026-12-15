@@ -9,6 +9,8 @@ from datetime import datetime
 import pytest
 
 from app.evidence.engine import build_evidence_bundle
+from app.core.config import Settings
+import app.generation.engine as generation_engine
 from app.generation.engine import (
     AnswerProviderError,
     InvalidAnswerOutputError,
@@ -160,6 +162,36 @@ def test_auto_language_uses_model_language_for_generated_answer() -> None:
     )
     assert response.requested_language == "auto"
     assert response.response_language == "hinglish"
+
+
+def test_answer_generation_uses_configured_sampling_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_answer_temperature=0.35,
+        llm_answer_top_p=0.72,
+    )
+    monkeypatch.setattr(generation_engine, "get_settings", lambda: settings)
+    bundle = _bundle(_retrieved())
+    evidence = bundle.evidence[0]
+    provider = FakeProvider(
+        _draft(claims=[{
+            "claim_id": "c1",
+            "text": "The excerpt says this.",
+            "evidence_ids": [evidence.evidence_id],
+        }])
+    )
+
+    asyncio.run(generate_answer(
+        AnswerRequest(query="What does it say?", max_output_tokens=73),
+        bundle,
+        provider=provider,
+    ))
+
+    assert provider.requests[0].temperature == 0.35
+    assert provider.requests[0].top_p == 0.72
+    assert provider.requests[0].max_tokens == 73
 
 
 @pytest.mark.parametrize(

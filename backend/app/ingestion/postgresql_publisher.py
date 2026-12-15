@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sys
 
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import selectinload
@@ -37,6 +37,9 @@ from app.retrieval.vector_backfill import _validate_embedding_json  # noqa: E402
 
 
 PUBLISH_DATABASE_URL_ENV = "DHARA_PUBLISH_DATABASE_URL"
+PUBLISH_EXPECTED_DATABASE_ENV = "DHARA_PUBLISH_EXPECTED_DATABASE"
+EXPECTED_ALEMBIC_REVISION = "0003_pgvector_embedding_vector"
+_PUBLISH_ADVISORY_LOCK_KEY = 0x4448415241505542  # "DHARAPUB"
 _REQUIRED_SOURCE_TABLES = {
     "crawl_urls",
     "crawled_documents",
@@ -137,6 +140,18 @@ def _sync_url_states(source_session, target_session, summary: PublishSummary) ->
             summary.url_states_inserted += 1
         elif _update_changed_fields(target_state, values):
             summary.url_states_updated += 1
+
+
+def _validate_postgresql_target(connection, *, expected_database_name: str) -> None:
+    """Fail closed unless this is the explicitly named database at the known head."""
+    actual_database = connection.execute(text("SELECT current_database()")).scalar_one()
+    if actual_database != expected_database_name:
+        raise ValueError("PostgreSQL publishing target database identity mismatch.")
+    if not inspect(connection).has_table("alembic_version"):
+        raise ValueError("PostgreSQL publishing target has no Alembic revision table.")
+    revisions = connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
+    if revisions != [EXPECTED_ALEMBIC_REVISION]:
+        raise ValueError("PostgreSQL publishing target is not at the expected Alembic revision.")
 
 
 def _sync_pages(
@@ -277,6 +292,7 @@ def _publish_sqlite_to_database(
     *,
     expected_model: str,
     expected_dimension: int,
+    expected_database_name: str | None = None,
 ) -> PublishSummary:
     if not expected_model.strip():
         raise ValueError("The configured embedding model ID must not be empty.")
@@ -310,6 +326,19 @@ def _publish_sqlite_to_database(
             with source_factory() as source_session:
                 with source_session.begin():
                     with database.transaction() as target_session:
+                        if database.dialect == "postgresql":
+                            if not expected_database_name:
+                                raise ValueError(
+                                    "An explicit expected PostgreSQL database name is required."
+                                )
+                            connection = target_session.connection()
+                            connection.execute(
+                                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                                {"lock_key": _PUBLISH_ADVISORY_LOCK_KEY},
+                            )
+                            _validate_postgresql_target(
+                                connection, expected_database_name=expected_database_name
+                            )
                         _sync_url_states(source_session, target_session, summary)
                         _sync_documents(
                             source_session,
@@ -330,10 +359,14 @@ def _publish_sqlite_to_database(
 def publish_sqlite_to_postgresql(
     source_db_path: Path | str,
     database: DatabaseRuntime,
+    *,
+    expected_database_name: str | None = None,
 ) -> PublishSummary:
     """Publish a SQLite corpus into an explicitly configured PostgreSQL runtime."""
     if database.dialect != "postgresql":
         raise ValueError("SQLite-to-PostgreSQL publishing requires PostgreSQL.")
+    if not expected_database_name:
+        raise ValueError("An explicit expected PostgreSQL database name is required.")
 
     settings = get_settings()
     return _publish_sqlite_to_database(
@@ -341,6 +374,7 @@ def publish_sqlite_to_postgresql(
         database,
         expected_model=settings.planned_embedding_model,
         expected_dimension=settings.planned_embedding_dim,
+        expected_database_name=expected_database_name,
     )
 
 
@@ -367,6 +401,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    expected_database_name = os.environ.get(PUBLISH_EXPECTED_DATABASE_ENV)
+    if not expected_database_name:
+        print(
+            f"Set {PUBLISH_EXPECTED_DATABASE_ENV} to the exact intended database name.",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         engine = create_db_engine(database_url)
@@ -380,7 +421,11 @@ def main(argv: list[str] | None = None) -> int:
 
     database = DatabaseRuntime(engine, create_session_factory(engine))
     try:
-        summary = publish_sqlite_to_postgresql(args.sqlite_db_path, database)
+        summary = publish_sqlite_to_postgresql(
+            args.sqlite_db_path,
+            database,
+            expected_database_name=expected_database_name,
+        )
     except DatabaseUnavailableError as exc:
         print(exc.public_detail, file=sys.stderr)
         return 1

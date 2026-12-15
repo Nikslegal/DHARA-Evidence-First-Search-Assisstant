@@ -11,6 +11,8 @@ from pathlib import Path
 import sys
 from typing import Generator
 from uuid import uuid4
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import inspect, select
@@ -28,7 +30,9 @@ from app.database.session import (  # noqa: E402
     init_db,
 )
 from app.ingestion.postgresql_publisher import (  # noqa: E402
+    EXPECTED_ALEMBIC_REVISION,
     _publish_sqlite_to_database,
+    _validate_postgresql_target,
     publish_sqlite_to_postgresql,
 )
 from app.core.config import get_settings  # noqa: E402
@@ -457,6 +461,53 @@ def test_public_publisher_rejects_sqlite_target_without_fallback(
         publish_sqlite_to_postgresql(source_path, target)
 
 
+class _FakeScalarResult:
+    def __init__(self, values: list[str]) -> None:
+        self._values = values
+
+    def scalar_one(self) -> str:
+        return self._values[0]
+
+    def scalars(self) -> "_FakeScalarResult":
+        return self
+
+    def all(self) -> list[str]:
+        return self._values
+
+
+class _FakeConnection:
+    def __init__(self, database_name: str, revisions: list[str]) -> None:
+        self.database_name = database_name
+        self.revisions = revisions
+
+    def execute(self, statement):
+        if "current_database" in str(statement):
+            return _FakeScalarResult([self.database_name])
+        return _FakeScalarResult(self.revisions)
+
+
+def test_publisher_rejects_wrong_database_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.ingestion.postgresql_publisher as publisher_module
+
+    monkeypatch.setattr(publisher_module, "inspect", lambda _conn: SimpleNamespace(has_table=lambda _: True))
+    with pytest.raises(ValueError, match="identity mismatch"):
+        _validate_postgresql_target(
+            _FakeConnection("reachinbox", [EXPECTED_ALEMBIC_REVISION]),
+            expected_database_name="dhara",
+        )
+
+
+def test_publisher_rejects_incorrect_alembic_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.ingestion.postgresql_publisher as publisher_module
+
+    monkeypatch.setattr(publisher_module, "inspect", lambda _conn: SimpleNamespace(has_table=lambda _: True))
+    with pytest.raises(ValueError, match="expected Alembic revision"):
+        _validate_postgresql_target(
+            _FakeConnection("dhara_test", ["0002_postgresql_lexical_search"]),
+            expected_database_name="dhara_test",
+        )
+
+
 def test_source_file_must_exist(
     tmp_path: Path,
     databases: tuple[Path, DatabaseRuntime, DatabaseRuntime],
@@ -562,7 +613,11 @@ def test_synthetic_sqlite_corpus_publishes_to_isolated_postgresql(
     with _database(source_path) as source:
         _create_source_document(source, url=source_url)
         try:
-            summary = publish_sqlite_to_postgresql(source_path, postgres_test_database)
+            summary = publish_sqlite_to_postgresql(
+                source_path,
+                postgres_test_database,
+                expected_database_name=make_url(_TEST_POSTGRES_URL).database,
+            )
             document, state, chunks, pages = _read_published(
                 postgres_test_database, source_url
             )
@@ -582,6 +637,49 @@ def test_synthetic_sqlite_corpus_publishes_to_isolated_postgresql(
                     select(CrawledDocument).where(
                         CrawledDocument.normalized_url == source_url
                     )
+                )
+                if document is not None:
+                    session.delete(document)
+                state = session.get(CrawlUrlState, source_url)
+                if state is not None:
+                    session.delete(state)
+
+
+@_REQUIRES_POSTGRES
+def test_concurrent_publishers_are_serialized_and_sequential_rerun_is_idempotent(
+    tmp_path: Path,
+    postgres_test_database: DatabaseRuntime,
+) -> None:
+    source_path = tmp_path / "concurrent-source.sqlite3"
+    source_url = f"https://fixture.invalid/publisher/{uuid4().hex}"
+    with _database(source_path) as source:
+        _create_source_document(
+            source,
+            url=source_url,
+            pages=[(1, "Page one"), (2, "Page two")],
+        )
+        expected_db = make_url(_TEST_POSTGRES_URL).database
+        def publish_once():
+            return publish_sqlite_to_postgresql(
+                source_path,
+                postgres_test_database,
+                expected_database_name=expected_db,
+            )
+
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda _: publish_once(), range(2)))
+            publish_once()
+            document, _, _, pages = _read_published(postgres_test_database, source_url)
+            assert document is not None
+            assert sorted((page.page_number, page.text) for page in pages) == [
+                (1, "Page one"), (2, "Page two")
+            ]
+            assert sum(result.documents_inserted for result in results) == 1
+        finally:
+            with postgres_test_database.transaction() as session:
+                document = session.scalar(
+                    select(CrawledDocument).where(CrawledDocument.normalized_url == source_url)
                 )
                 if document is not None:
                     session.delete(document)

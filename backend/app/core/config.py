@@ -3,7 +3,7 @@
 from functools import lru_cache
 from urllib.parse import urlsplit
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     llm_ollama_base_url: str = "http://127.0.0.1:11434"
     llm_ollama_model: str = "qwen3.5:4b-q4_K_M"
     llm_ollama_timeout_seconds: float = 120.0
+    llm_answer_temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    llm_answer_top_p: float = Field(default=0.9, gt=0.0, le=1.0)
 
     @field_validator("api_cors_origins")
     @classmethod

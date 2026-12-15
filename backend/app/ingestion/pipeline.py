@@ -32,6 +32,7 @@ def load_robots_for_crawl(
     fetch_robots: bool = True,
     timeout: float = 20.0,
     client: httpx.Client | None = None,
+    allowed_hosts: set[str] | None = None,
 ) -> RobotsDocument:
     """Load robots.txt from a local file or live endpoint before crawling."""
     if robots_file is not None and robots_file.is_file():
@@ -49,6 +50,7 @@ def load_robots_for_crawl(
             user_agent=user_agent,
             timeout=timeout,
             client=client,
+            allowed_hosts=allowed_hosts,
         )
 
     return RobotsDocument(
@@ -334,6 +336,7 @@ def run_crawl_pipeline(
             fetch_robots=fetch_robots,
             timeout=timeout_seconds,
             client=active_client,
+            allowed_hosts=effective_allowed_hosts,
         )
 
         rate_limiter = PerHostRateLimiter(

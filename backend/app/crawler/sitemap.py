@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 import httpx
 
 from app.crawler.robots import RobotsDocument, evaluate_url_against_robots, fetch_robots_txt
+from app.crawler.url_policy import has_private_or_auth_path, validate_request_url
 
 _ASSET_EXTENSIONS = (
     ".jpg",
@@ -163,10 +164,16 @@ def _local_name(tag: str) -> str:
 def normalize_url(url: str) -> str:
     """Normalize scheme, host, default port, empty path, and fragment for deduplication."""
     raw = url.strip()
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+        if parts.username is not None or parts.password is not None:
+            return raw.split("#", 1)[0]
+    except ValueError:
+        # Preserve malformed input for the scope validator to reject safely.
+        return raw.split("#", 1)[0]
     scheme = parts.scheme.lower()
     hostname = (parts.hostname or "").lower()
-    port = parts.port
 
     if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
         netloc = f"{hostname}:{port}"
@@ -250,7 +257,10 @@ def _find_child_text(parent: ET.Element, target_local_name: str) -> str | None:
 
 def classify_url(url: str) -> tuple[str, bool, str]:
     """Classify URL into (resource_type, is_blog, category)."""
-    path_lower = urlsplit(url).path.lower()
+    try:
+        path_lower = urlsplit(url).path.lower()
+    except ValueError:
+        return "asset", False, "asset"
 
     if path_lower.endswith(".pdf"):
         return "pdf", False, "pdf"
@@ -280,7 +290,10 @@ def evaluate_url_scope(
     resource_type: str,
 ) -> tuple[bool, list[str], bool, str | None]:
     """Check scheme, domain allowlist, public-only scope, asset type, and robots rules."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False, ["invalid_url"], False, None
     scheme = parts.scheme.lower()
     host = (parts.hostname or "").lower()
     reasons: list[str] = []
@@ -290,6 +303,9 @@ def evaluate_url_scope(
 
     if host not in allowed_hosts:
         reasons.append("out_of_scope_domain")
+    valid_authority, authority_reason = validate_request_url(url, allowed_hosts=allowed_hosts)
+    if not valid_authority and authority_reason not in reasons:
+        reasons.append(authority_reason)
 
     if _has_private_or_auth_segment(url):
         reasons.append("authenticated_or_private_scope")
@@ -468,6 +484,11 @@ def discover_sitemaps(
     parsed_base = urlsplit(base_url)
     base_host = (parsed_base.hostname or "").lower()
     effective_allowed_hosts = {h.lower() for h in (allowed_hosts or {base_host})}
+    base_permitted, base_reason = validate_request_url(
+        base_url, allowed_hosts=effective_allowed_hosts
+    )
+    if not base_permitted:
+        raise ValueError(f"base_url_{base_reason}")
     robots_url = urljoin(f"{parsed_base.scheme}://{parsed_base.netloc}/", "robots.txt")
 
     headers = {
@@ -477,7 +498,7 @@ def discover_sitemaps(
     owns_client = client is None
     active_client = client or httpx.Client(
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
         headers=headers,
     )
 
@@ -487,6 +508,7 @@ def discover_sitemaps(
             user_agent=user_agent,
             timeout=timeout,
             client=active_client,
+            allowed_hosts=effective_allowed_hosts,
         )
         seed_sitemaps = list(robots_doc.sitemaps)
 
@@ -500,6 +522,14 @@ def discover_sitemaps(
 
         while queue:
             sitemap_url, depth = queue.pop(0)
+            raw_sitemap_permitted, raw_sitemap_reason = validate_request_url(
+                sitemap_url, allowed_hosts=effective_allowed_hosts
+            )
+            if not raw_sitemap_permitted:
+                skipped_sitemaps.append(
+                    {"url": sitemap_url, "depth": depth, "reason": raw_sitemap_reason}
+                )
+                continue
             norm_sitemap = normalize_url(sitemap_url)
 
             if norm_sitemap in visited_sitemap_urls:
@@ -520,10 +550,12 @@ def discover_sitemaps(
                 )
                 continue
 
-            sitemap_host = (urlsplit(norm_sitemap).hostname or "").lower()
-            if sitemap_host not in effective_allowed_hosts:
+            sitemap_permitted, sitemap_reason = validate_request_url(
+                norm_sitemap, allowed_hosts=effective_allowed_hosts
+            )
+            if not sitemap_permitted:
                 skipped_sitemaps.append(
-                    {"url": sitemap_url, "depth": depth, "reason": "out_of_scope_sitemap_domain"}
+                    {"url": sitemap_url, "depth": depth, "reason": sitemap_reason}
                 )
                 continue
 
@@ -533,7 +565,37 @@ def discover_sitemaps(
                 time.sleep(request_delay_seconds)
 
             try:
-                response = active_client.get(sitemap_url, headers=headers)
+                current_sitemap_url = norm_sitemap
+                for redirect_count in range(6):
+                    response = active_client.get(
+                        current_sitemap_url, headers=headers, follow_redirects=False
+                    )
+                    if not response.is_redirect or "location" not in response.headers:
+                        break
+                    if redirect_count == 5:
+                        raise ValueError("too_many_sitemap_redirects")
+                    raw_next_url = urljoin(current_sitemap_url, response.headers["location"])
+                    redirect_ok, redirect_reason = validate_request_url(
+                        raw_next_url, allowed_hosts=effective_allowed_hosts
+                    )
+                    next_sitemap_url = normalize_url(raw_next_url)
+                    if redirect_ok:
+                        if has_private_or_auth_path(next_sitemap_url):
+                            redirect_ok, redirect_reason = False, "authenticated_or_private_scope"
+                    if redirect_ok:
+                        next_sitemap_ok, reasons, _, _ = evaluate_url_scope(
+                            next_sitemap_url,
+                            allowed_hosts=effective_allowed_hosts,
+                            robots_doc=robots_doc,
+                            user_agent=user_agent,
+                            resource_type="html",
+                        )
+                        redirect_ok = next_sitemap_ok
+                        if not redirect_ok:
+                            redirect_reason = ";".join(reasons)
+                    if not redirect_ok:
+                        raise ValueError(f"sitemap_redirect_blocked:{redirect_reason}")
+                    current_sitemap_url = next_sitemap_url
                 final_url = str(response.url)
                 final_norm = normalize_url(final_url)
                 if final_norm != norm_sitemap:
@@ -746,6 +808,7 @@ def discover_local_sitemaps(
             user_agent=user_agent,
             timeout=timeout,
             client=client,
+            allowed_hosts=effective_allowed_hosts,
         )
     else:
         effective_robots = RobotsDocument(
@@ -1015,6 +1078,7 @@ def review_excluded_inventory_urls(
     timeout: float = 20.0,
     request_delay_seconds: float = 0.5,
     client: httpx.Client | None = None,
+    allowed_hosts: set[str] | None = None,
 ) -> list[ExclusionReviewRow]:
     """Review excluded URLs from sitemap_inventory.csv without bypassing Cloudflare or hitting sensitive pages."""
     with inventory_csv_path.open("r", encoding="utf-8", newline="") as handle:
@@ -1026,10 +1090,13 @@ def review_excluded_inventory_urls(
         "User-Agent": user_agent,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
     }
+    effective_allowed_hosts = {
+        host.lower() for host in (allowed_hosts or {"www.au.bank.in", "au.bank.in"})
+    }
     owns_client = client is None
     active_client = client or httpx.Client(
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
         headers=headers,
     )
 
@@ -1069,6 +1136,17 @@ def review_excluded_inventory_urls(
                 )
                 continue
 
+            initial_ok, initial_reason = validate_request_url(
+                url, allowed_hosts=effective_allowed_hosts
+            )
+            if not initial_ok:
+                reviews.append(ExclusionReviewRow(
+                    url=url, original_exclusion_reason=original_reason,
+                    robots_allowed=robots_allowed, public_page_check="skipped_unsafe_url",
+                    final_decision="exclude", decision_reason=initial_reason,
+                ))
+                continue
+
             if not path_lower.startswith("/support/contact-us/"):
                 reviews.append(
                     ExclusionReviewRow(
@@ -1088,7 +1166,46 @@ def review_excluded_inventory_urls(
 
             slug_hint = _classify_support_slug_hint(path_lower)
             try:
-                resp = active_client.get(url, headers=headers)
+                robots_url = urljoin(f"{urlsplit(url).scheme}://{urlsplit(url).netloc}/", "robots.txt")
+                robots_doc = fetch_robots_txt(
+                    robots_url, user_agent=user_agent, timeout=timeout,
+                    client=active_client, allowed_hosts=effective_allowed_hosts,
+                )
+                if not evaluate_url_against_robots(url, robots_doc, user_agent).allowed:
+                    reviews.append(ExclusionReviewRow(
+                        url=url, original_exclusion_reason=original_reason,
+                        robots_allowed=False, public_page_check="skipped_robots_disallowed",
+                        final_decision="exclude", decision_reason="robots_disallowed_or_unavailable",
+                    ))
+                    continue
+                current_url = url
+                for redirect_count in range(6):
+                    resp = active_client.get(current_url, headers=headers, follow_redirects=False)
+                    if not resp.is_redirect or "location" not in resp.headers:
+                        break
+                    if redirect_count == 5:
+                        raise ValueError("too_many_review_redirects")
+                    raw_next_url = urljoin(current_url, resp.headers["location"])
+                    next_ok, next_reason = validate_request_url(
+                        raw_next_url, allowed_hosts=effective_allowed_hosts
+                    )
+                    next_url = normalize_url(raw_next_url)
+                    if next_ok:
+                        next_path = urlsplit(next_url).path.lower().rstrip("/") or "/"
+                        if next_path in _DIRECT_SENSITIVE_ROUTES:
+                            next_ok, next_reason = False, _DIRECT_SENSITIVE_ROUTES[next_path]
+                        elif classify_url(next_url)[0] == "asset":
+                            next_ok, next_reason = False, "non_document_asset"
+                        elif not evaluate_url_against_robots(next_url, robots_doc, user_agent).allowed:
+                            next_ok, next_reason = False, "robots_disallowed_or_unavailable"
+                        elif (
+                            has_private_or_auth_path(next_url)
+                            and not next_path.startswith("/support/contact-us/")
+                        ):
+                            next_ok, next_reason = False, "authenticated_or_private_scope"
+                    if not next_ok:
+                        raise ValueError(f"review_redirect_blocked:{next_reason}")
+                    current_url = next_url
                 cf_mitigated = resp.headers.get("cf-mitigated", "").lower()
                 if resp.status_code == 403 and cf_mitigated == "challenge":
                     reviews.append(
@@ -1136,6 +1253,15 @@ def review_excluded_inventory_urls(
                             decision_reason=f"uncertain_http_{resp.status_code}_{slug_hint}",
                         )
                     )
+            except ValueError as exc:
+                blocked = str(exc).startswith("review_redirect_blocked")
+                reviews.append(ExclusionReviewRow(
+                    url=url, original_exclusion_reason=original_reason,
+                    robots_allowed=robots_allowed,
+                    public_page_check="error_unsafe_redirect" if blocked else "error_ValueError",
+                    final_decision="exclude",
+                    decision_reason="unsafe_redirect_blocked" if blocked else "uncertain_fetch_error",
+                ))
             except httpx.HTTPError as exc:
                 reviews.append(
                     ExclusionReviewRow(

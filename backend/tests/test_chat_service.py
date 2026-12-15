@@ -202,6 +202,15 @@ def test_generation_failure_propagates_and_closes_provider() -> None:
     assert factory.provider is not None and factory.provider.closed
 
 
+def test_provider_configuration_failure_is_reported_as_safe_generation_error() -> None:
+    def unavailable_provider():
+        raise ValueError("private local endpoint configuration")
+
+    service = _service(provider_factory=unavailable_provider)
+    with pytest.raises(AnswerProviderError, match="provider is unavailable"):
+        asyncio.run(service.handle_chat(AnswerRequest(query="Synthetic question")))
+
+
 def test_verification_provider_failure_returns_fail_closed_abstention() -> None:
     factory = ProviderFactory(fail_on_call=2)
     result = asyncio.run(

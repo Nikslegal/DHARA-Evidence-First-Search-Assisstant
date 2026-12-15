@@ -304,21 +304,37 @@ def test_postgresql_database_never_falls_back_to_sqlite_retrieval() -> None:
     engine = create_db_engine(
         "postgresql+psycopg://dhara:unused@example.invalid:5432/dhara"
     )
-    retrieval_called = False
+    database = DatabaseRuntime(engine, create_session_factory(engine))
+    factory = ProviderFactory()
+    calls: list[tuple[str, object]] = []
 
-    def retrieve(*_args, **_kwargs):
-        nonlocal retrieval_called
-        retrieval_called = True
-        return []
+    def retrieve(_query, *, top_k, database):
+        calls.append(("retrieve", database))
+        assert top_k == 5
+        return [_chunk()]
+
+    def metadata(document_ids, *, database):
+        calls.append(("metadata", database))
+        assert document_ids == (17,)
+        return {}
 
     try:
-        service = ChatService(
-            database=DatabaseRuntime(engine, create_session_factory(engine)),
-            retriever=retrieve,
+        result = asyncio.run(
+            _service(
+                provider_factory=factory,
+                retriever=retrieve,
+                metadata_loader=metadata,
+                database=database,
+            ).handle_chat(AnswerRequest(query="Synthetic question"))
         )
-        with pytest.raises(DatabaseUnavailableError, match="PostgreSQL chat retrieval"):
-            asyncio.run(service.handle_chat(AnswerRequest(query="Synthetic question")))
-        assert retrieval_called is False
+        assert result.verification.status == "verified"
+        assert factory.provider is not None and factory.provider.closed
+        assert calls == [
+            ("retrieve", database),
+            ("metadata", database),
+        ]
+        assert calls[0][1] is database
+        assert calls[1][1] is database
     finally:
         engine.dispose()
 

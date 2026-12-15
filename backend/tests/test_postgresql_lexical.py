@@ -7,8 +7,10 @@ database; fixture rows are uniquely named and removed individually.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -21,9 +23,13 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.engine import make_url
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.database.session import create_db_engine, create_session_factory
+import app.evidence.engine as evidence_engine
+import app.evidence.source_metadata as source_metadata_module
+from app.evidence.source_metadata import load_source_metadata
+from app.llm import GenerationRequest, GenerationResult
 from app.models.chunks import DocumentChunk
 from app.models.crawl import CrawlUrlState, CrawledDocument
 from app.retrieval.engine import (
@@ -34,8 +40,11 @@ from app.retrieval.engine import (
 import app.retrieval.hybrid_engine as hybrid_engine
 from app.retrieval.embeddings import EXPECTED_DIMENSION, MODEL_ID
 from app.retrieval.hybrid_engine import HybridRetrievalError, search_chunks_hybrid
+import app.retrieval.vector_engine as vector_engine
 from app.retrieval.vector_engine import search_chunks_by_vector
+from app.schemas.answer import AnswerRequest
 from app.schemas.retrieval import HybridRetrievedChunk
+from app.services.chat import ChatService
 
 
 _TEST_DATABASE_URL = os.environ.get("DHARA_TEST_POSTGRES_URL")
@@ -431,6 +440,79 @@ def _remove_hybrid_fixture(
             session.delete(url_state)
 
 
+class _DeterministicChatProvider:
+    def __init__(self, claim_text: str) -> None:
+        self.claim_text = claim_text
+        self.calls = 0
+        self.closed = False
+
+    async def generate(self, request: GenerationRequest) -> GenerationResult:
+        self.calls += 1
+        payload = json.loads(request.messages[-1].content.split("\n", 1)[1])
+        if self.calls == 1:
+            evidence_id = payload["evidence"][0]["evidence_id"]
+            response = {
+                "status": "answered",
+                "language": "english",
+                "abstention_reason": None,
+                "claims": [{
+                    "claim_id": "synthetic-claim",
+                    "text": self.claim_text,
+                    "evidence_ids": [evidence_id],
+                }],
+            }
+        else:
+            evidence_id = next(
+                item["evidence_id"]
+                for item in payload["evidence"]
+                if item["cited_for_claim"]
+            )
+            response = {
+                "status": "supported",
+                "explanation": "Deterministic synthetic test assessment.",
+                "supporting_evidence_ids": [evidence_id],
+                "contradicting_evidence_ids": [],
+                "supporting_quotes": [],
+            }
+        return GenerationResult(
+            text=json.dumps(response),
+            model="synthetic-postgresql-test-provider",
+        )
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _install_sqlite_fallback_sentinels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[str]:
+    invoked: list[str] = []
+
+    def forbidden(name: str):
+        def fail(*_args, **_kwargs):
+            invoked.append(name)
+            raise AssertionError(f"SQLite fallback was invoked: {name}")
+
+        return fail
+
+    monkeypatch.setattr(
+        hybrid_engine,
+        "search_chunks_with_scores",
+        forbidden("hybrid_engine.search_chunks_with_scores"),
+    )
+    monkeypatch.setattr(
+        vector_engine,
+        "create_sqlite_engine",
+        forbidden("vector_engine.create_sqlite_engine"),
+    )
+    monkeypatch.setattr(
+        source_metadata_module.sqlite3,
+        "connect",
+        forbidden("source_metadata.sqlite3.connect"),
+    )
+    return invoked
+
+
 @_REQUIRES_POSTGRES
 def test_postgresql_hybrid_fuses_real_retrievers_and_preserves_contract(
     database: DatabaseRuntime,
@@ -528,6 +610,145 @@ def test_postgresql_hybrid_fuses_real_retrievers_and_preserves_contract(
             database=database,
             embedder=_HybridQueryEmbedder(None),
         ) == []
+    finally:
+        _remove_hybrid_fixture(database, normalized_url, document_id)
+
+
+@_REQUIRES_POSTGRES
+def test_postgresql_chat_service_uses_real_retrieval_and_metadata(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = uuid4().hex
+    normalized_url, document_id, chunk_ids = _create_hybrid_fixture(database, marker)
+
+    try:
+        settings = Settings(
+            _env_file=None,
+            crawler_allowed_hosts=("fixture.invalid",),
+            planned_embedding_model=MODEL_ID,
+            planned_embedding_dim=EXPECTED_DIMENSION,
+        )
+        monkeypatch.setattr(hybrid_engine, "get_settings", lambda: settings)
+        monkeypatch.setattr(evidence_engine, "get_settings", lambda: settings)
+        sqlite_fallbacks = _install_sqlite_fallback_sentinels(monkeypatch)
+
+        calls: list[tuple[str, DatabaseRuntime]] = []
+        embedder = _HybridQueryEmbedder(_hybrid_vector())
+        provider = _DeterministicChatProvider(f"fixturelex {marker} overlap")
+
+        def retrieve(query: str, *, top_k: int, database: DatabaseRuntime):
+            calls.append(("retrieve", database))
+            return search_chunks_hybrid(
+                query,
+                top_k=top_k,
+                database=database,
+                embedder=embedder,
+            )
+
+        def metadata_loader(document_ids, *, database: DatabaseRuntime):
+            calls.append(("metadata", database))
+            return load_source_metadata(document_ids, database=database)
+
+        service = ChatService(
+            database=database,
+            provider_factory=lambda: provider,
+            retriever=retrieve,
+            metadata_loader=metadata_loader,
+        )
+        response = asyncio.run(
+            service.handle_chat(
+                AnswerRequest(
+                    query=f"fixturelex {marker}",
+                    requested_language="english",
+                )
+            )
+        )
+
+        assert database.dialect == "postgresql"
+        assert response.verification.status == "verified"
+        assert response.verification.answer.status == "answered"
+        assert response.evidence.status == "prepared"
+        assert response.evidence.citations
+        assert response.evidence.evidence
+        assert response.evidence.evidence[0].document_id == document_id
+        assert response.evidence.evidence[0].chunk_id in chunk_ids
+        assert response.evidence.evidence[0].source_url == normalized_url
+        assert response.evidence.evidence[0].canonical_url == normalized_url
+        assert response.evidence.evidence[0].text == f"fixturelex {marker} overlap"
+        assert response.evidence.citations[0].url == normalized_url
+        assert provider.calls == 2
+        assert provider.closed
+        assert [name for name, _ in calls] == ["retrieve", "metadata"]
+        assert calls[0][1] is database
+        assert calls[1][1] is database
+        assert sqlite_fallbacks == []
+    finally:
+        _remove_hybrid_fixture(database, normalized_url, document_id)
+
+
+@_REQUIRES_POSTGRES
+def test_postgresql_chat_service_abstains_on_empty_retrieval(
+    database: DatabaseRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = uuid4().hex
+    normalized_url, document_id, _chunk_ids = _create_hybrid_fixture(database, marker)
+
+    try:
+        settings = Settings(
+            _env_file=None,
+            crawler_allowed_hosts=("fixture.invalid",),
+            planned_embedding_model=MODEL_ID,
+            planned_embedding_dim=EXPECTED_DIMENSION,
+        )
+        monkeypatch.setattr(hybrid_engine, "get_settings", lambda: settings)
+        monkeypatch.setattr(evidence_engine, "get_settings", lambda: settings)
+        sqlite_fallbacks = _install_sqlite_fallback_sentinels(monkeypatch)
+
+        calls: list[tuple[str, DatabaseRuntime]] = []
+        provider = _DeterministicChatProvider("No evidence should be generated.")
+
+        def retrieve(query: str, *, top_k: int, database: DatabaseRuntime):
+            calls.append(("retrieve", database))
+            return search_chunks_hybrid(
+                query,
+                top_k=top_k,
+                database=database,
+                embedder=_HybridQueryEmbedder(None),
+            )
+
+        def metadata_loader(document_ids, *, database: DatabaseRuntime):
+            calls.append(("metadata", database))
+            return load_source_metadata(document_ids, database=database)
+
+        service = ChatService(
+            database=database,
+            provider_factory=lambda: provider,
+            retriever=retrieve,
+            metadata_loader=metadata_loader,
+        )
+        response = asyncio.run(
+            service.handle_chat(
+                AnswerRequest(
+                    query=f"dharaempty{uuid4().hex}",
+                    requested_language="english",
+                )
+            )
+        )
+
+        assert database.dialect == "postgresql"
+        assert response.verification.status == "abstained"
+        assert response.verification.answer.status == "abstained"
+        assert response.evidence.status == "no_retrieval_results"
+        assert response.evidence.evidence == ()
+        assert response.evidence.citations == ()
+        assert provider.calls == 0
+        assert provider.closed
+        assert [name for name, _ in calls] == ["retrieve", "metadata"]
+        assert calls[0][1] is database
+        assert calls[1][1] is database
+        assert sqlite_fallbacks == []
     finally:
         _remove_hybrid_fixture(database, normalized_url, document_id)
 

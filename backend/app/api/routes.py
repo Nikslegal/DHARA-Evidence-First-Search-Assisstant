@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.dependencies import get_chat_service
+from app.database.runtime import DatabaseUnavailableError
 from app.generation import AnswerGenerationError
 from app.retrieval.hybrid_engine import HybridRetrievalError
 from app.schemas.answer import AnswerRequest
@@ -87,6 +88,11 @@ async def chat(
     """Run the evidence-first pipeline and return only its verified result."""
     try:
         return await service.handle_chat(request)
+    except DatabaseUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=exc.public_detail,
+        ) from None
     except HybridRetrievalError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

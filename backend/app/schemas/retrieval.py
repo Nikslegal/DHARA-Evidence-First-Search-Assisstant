@@ -36,6 +36,12 @@ class BM25RetrievedChunk(RetrievedChunk):
     bm25_score: float
 
 
+class PostgreSQLLexicalRetrievedChunk(RetrievedChunk):
+    """A PostgreSQL lexical result scored with ts_rank_cd, not BM25."""
+
+    ts_rank_cd_score: float
+
+
 class HybridRetrievedChunk(RetrievedChunk):
     """A chunk ranked by Reciprocal Rank Fusion of BM25 and vector results."""
 

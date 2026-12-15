@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +15,8 @@ from app.generation import AnswerProviderError
 from app.llm import GenerationRequest, GenerationResult
 from app.schemas.answer import AnswerRequest
 from app.schemas.retrieval import HybridRetrievedChunk
+from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
+from app.database.session import create_db_engine, create_session_factory
 from app.services.chat import ChatOrchestrationError, ChatService
 
 
@@ -119,7 +121,7 @@ def _service(
     evidence_builder=build_evidence_bundle,
     answer_generator=None,
     answer_verifier=None,
-    path_resolver=None,
+    database=None,
 ) -> ChatService:
     returned_chunks = [_chunk()] if chunks is None else chunks
 
@@ -129,15 +131,12 @@ def _service(
     def load_metadata(_document_ids, **_kwargs):
         return {}
 
-    def resolve(_db_path):
-        return Path("C:/tmp/dhara-chat-fixture.db")
-
     kwargs = {
         "provider_factory": provider_factory or ProviderFactory(),
+        "database": database or SimpleNamespace(dialect="sqlite"),
         "retriever": retriever or retrieve,
         "metadata_loader": metadata_loader or load_metadata,
         "evidence_builder": evidence_builder,
-        "path_resolver": path_resolver or resolve,
     }
     if answer_generator is not None:
         kwargs["answer_generator"] = answer_generator
@@ -229,21 +228,17 @@ def test_partial_verification_exposes_only_supported_claim_as_final_answer() -> 
     assert [claim.claim_id for claim in result.verification.unresolved_claims] == ["c2"]
 
 
-def test_retrieval_and_metadata_share_one_resolved_absolute_path() -> None:
-    calls: list[tuple[str, Path]] = []
-    database_path = Path("C:/isolated/chat.db")
+def test_retrieval_and_metadata_receive_the_same_database_dependency() -> None:
+    calls: list[tuple[str, object]] = []
+    database = SimpleNamespace(dialect="sqlite")
 
-    def resolve(path):
-        calls.append(("resolve", path))
-        return database_path
-
-    def retrieve(_query, *, top_k, db_path):
-        calls.append(("retrieve", db_path))
+    def retrieve(_query, *, top_k, database):
+        calls.append(("retrieve", database))
         assert top_k == 5
         return [_chunk()]
 
-    def metadata(document_ids, *, db_path):
-        calls.append(("metadata", db_path))
+    def metadata(document_ids, *, database):
+        calls.append(("metadata", database))
         assert document_ids == (17,)
         return {}
 
@@ -251,13 +246,12 @@ def test_retrieval_and_metadata_share_one_resolved_absolute_path() -> None:
         _service(
             retriever=retrieve,
             metadata_loader=metadata,
-            path_resolver=resolve,
+            database=database,
         ).handle_chat(AnswerRequest(query="Synthetic question"))
     )
     assert calls == [
-        ("resolve", None),
-        ("retrieve", database_path),
-        ("metadata", database_path),
+        ("retrieve", database),
+        ("metadata", database),
     ]
 
 
@@ -304,3 +298,40 @@ def test_no_raw_unverified_answer_is_returned() -> None:
     assert result.verification.answer.status == "answered"
     assert result.verification.answer.claims[0].support_status == "supported"
     assert not hasattr(result, "answer")
+
+
+def test_postgresql_database_never_falls_back_to_sqlite_retrieval() -> None:
+    engine = create_db_engine(
+        "postgresql+psycopg://dhara:unused@example.invalid:5432/dhara"
+    )
+    retrieval_called = False
+
+    def retrieve(*_args, **_kwargs):
+        nonlocal retrieval_called
+        retrieval_called = True
+        return []
+
+    try:
+        service = ChatService(
+            database=DatabaseRuntime(engine, create_session_factory(engine)),
+            retriever=retrieve,
+        )
+        with pytest.raises(DatabaseUnavailableError, match="PostgreSQL chat retrieval"):
+            asyncio.run(service.handle_chat(AnswerRequest(query="Synthetic question")))
+        assert retrieval_called is False
+    finally:
+        engine.dispose()
+
+
+def test_missing_database_fails_before_retrieval_or_answer_generation() -> None:
+    retrieval_called = False
+
+    def retrieve(*_args, **_kwargs):
+        nonlocal retrieval_called
+        retrieval_called = True
+        return []
+
+    service = ChatService(retriever=retrieve)
+    with pytest.raises(DatabaseUnavailableError, match="explicitly configured database"):
+        asyncio.run(service.handle_chat(AnswerRequest(query="Synthetic question")))
+    assert retrieval_called is False

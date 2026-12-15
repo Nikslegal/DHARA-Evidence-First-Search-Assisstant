@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 
 from app.evidence.engine import build_evidence_bundle
 from app.evidence.source_metadata import load_source_metadata
 from app.generation.engine import generate_answer
 from app.llm import LLMProvider, OllamaChatProvider
-from app.retrieval.database import resolve_database_path
+from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.retrieval.hybrid_engine import search_chunks_hybrid
 from app.schemas.answer import AnswerRequest, AnswerResponse
 from app.schemas.api import ChatResponse
@@ -27,7 +26,6 @@ EvidenceBuilder = Callable[..., EvidenceBundle]
 AnswerGenerator = Callable[..., Awaitable[AnswerResponse]]
 AnswerVerifier = Callable[..., Awaitable[VerificationResult]]
 ProviderFactory = Callable[[], LLMProvider]
-DatabasePathResolver = Callable[[Path | str | None], Path]
 
 
 class ChatOrchestrationError(RuntimeError):
@@ -42,52 +40,72 @@ class ChatService:
     """Run retrieval, provenance preparation, generation, then verification.
 
     The service owns providers it creates from ``provider_factory`` and closes
-    them after each request when they expose an async ``aclose`` method. Database
-    connections remain scoped to the existing retrieval and metadata functions.
-    All dependencies can be replaced with fakes in offline tests.
+    them after each request when they expose an async ``aclose`` method. It
+    receives the application-owned database runtime; each database operation
+    creates and closes its own session. All dependencies can be replaced with
+    fakes in offline tests.
     """
 
     def __init__(
         self,
         *,
         provider_factory: ProviderFactory = _default_provider_factory,
+        database: DatabaseRuntime | None = None,
         retriever: HybridRetriever = search_chunks_hybrid,
         metadata_loader: MetadataLoader = load_source_metadata,
         evidence_builder: EvidenceBuilder = build_evidence_bundle,
         answer_generator: AnswerGenerator = generate_answer,
         answer_verifier: AnswerVerifier = verify_answer_claims,
-        path_resolver: DatabasePathResolver = resolve_database_path,
         top_k: int = 5,
     ) -> None:
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
             raise ValueError("top_k must be a positive integer")
         self._provider_factory = provider_factory
+        self._database = database
         self._retriever = retriever
         self._metadata_loader = metadata_loader
         self._evidence_builder = evidence_builder
         self._answer_generator = answer_generator
         self._answer_verifier = answer_verifier
-        self._path_resolver = path_resolver
         self._top_k = top_k
+
+    @property
+    def database(self) -> DatabaseRuntime | None:
+        """Return the database runtime bound to this service."""
+        return self._database
+
+    def bind_database(self, database: DatabaseRuntime) -> None:
+        """Bind the app-owned runtime if this service has no explicit database."""
+        if self._database is not None and self._database is not database:
+            raise ValueError("ChatService already has a different database runtime")
+        self._database = database
 
     async def handle_chat(self, request: AnswerRequest) -> ChatResponse:
         """Orchestrate a single request without blocking the async event loop."""
         if not isinstance(request, AnswerRequest):
             raise TypeError("request must be an AnswerRequest")
 
-        # Resolve once and share this same absolute path with both DB operations.
-        database_path = self._path_resolver(None)
+        database = self._database
+        if database is None:
+            raise DatabaseUnavailableError(
+                "Chat requests require an explicitly configured database."
+            )
+        if database.dialect != "sqlite":
+            raise DatabaseUnavailableError(
+                "PostgreSQL chat retrieval is not implemented in this phase."
+            )
+
         chunks = await asyncio.to_thread(
             self._retriever,
             request.query,
             top_k=self._top_k,
-            db_path=database_path,
+            database=database,
         )
         document_ids = tuple(dict.fromkeys(chunk.document_id for chunk in chunks))
         source_metadata = await asyncio.to_thread(
             self._metadata_loader,
             document_ids,
-            db_path=database_path,
+            database=database,
         )
         evidence = self._evidence_builder(chunks, source_metadata=source_metadata)
 

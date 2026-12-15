@@ -8,6 +8,7 @@ import sqlite3
 
 import pytest
 
+from app.database.runtime import DatabaseRuntime
 from app.database.session import create_session_factory, create_sqlite_engine, init_db
 from app.evidence.source_metadata import load_source_metadata
 from app.models.crawl import CrawlUrlState, CrawledDocument
@@ -127,3 +128,25 @@ def test_missing_crawl_state_fields_are_returned_as_none(tmp_path: Path) -> None
     assert source.lastmod is None
     assert source.last_modified_header is None
     assert source.etag is None
+
+
+def test_application_database_runtime_uses_a_short_lived_sqlalchemy_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "runtime-metadata.sqlite"
+    _seed_document(db_path)
+    engine = create_sqlite_engine(db_path)
+    database = DatabaseRuntime(engine, create_session_factory(engine))
+
+    def reject_sqlite_direct_connection(*_args, **_kwargs):
+        raise AssertionError("app metadata path should use its SQLAlchemy session factory")
+
+    monkeypatch.setattr(sqlite3, "connect", reject_sqlite_direct_connection)
+    try:
+        metadata = load_source_metadata([1], database=database)
+    finally:
+        engine.dispose()
+
+    assert metadata[1].title == "Synthetic title"
+    assert metadata[1].lastmod == "2026-01-01T00:00:00Z"

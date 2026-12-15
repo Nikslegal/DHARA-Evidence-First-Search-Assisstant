@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from app.core.config import get_settings
+from app.database.runtime import DatabaseRuntime
 from app.retrieval.database import resolve_database_path
 from app.retrieval.engine import search_chunks_with_scores
 from app.retrieval.vector_engine import QueryEmbedder, search_chunks_by_vector
@@ -59,6 +60,7 @@ def search_chunks_hybrid(
     top_k: int = 5,
     rrf_k: int = 60,
     db_path: Path | str | None = None,
+    database: DatabaseRuntime | None = None,
     bm25_retriever: BM25Retriever | None = None,
     vector_retriever: VectorRetriever | None = None,
     embedder: QueryEmbedder | None = None,
@@ -78,7 +80,14 @@ def search_chunks_hybrid(
     if not query.strip():
         return []
 
-    resolved_db_path = resolve_database_path(db_path)
+    if database is not None and database.dialect != "sqlite":
+        raise HybridRetrievalError("PostgreSQL retrieval is not implemented yet")
+
+    resolved_db_path = (
+        database.sqlite_path
+        if database is not None
+        else resolve_database_path(db_path)
+    )
     lexical_search = (
         bm25_retriever if bm25_retriever is not None else search_chunks_with_scores
     )
@@ -87,21 +96,22 @@ def search_chunks_hybrid(
     )
 
     try:
-        bm25_results = lexical_search(
-            query,
-            top_k=top_k,
-            db_path=resolved_db_path,
-        )
+        lexical_kwargs = {"top_k": top_k, "db_path": resolved_db_path}
+        if database is not None:
+            lexical_kwargs["database"] = database
+        bm25_results = lexical_search(query, **lexical_kwargs)
     except Exception as exc:
         raise HybridRetrievalError("BM25") from exc
 
     try:
-        vector_results = vector_search(
-            query,
-            top_k=top_k,
-            db_path=resolved_db_path,
-            embedder=embedder,
-        )
+        vector_kwargs = {
+            "top_k": top_k,
+            "db_path": resolved_db_path,
+            "embedder": embedder,
+        }
+        if database is not None:
+            vector_kwargs["database"] = database
+        vector_results = vector_search(query, **vector_kwargs)
     except Exception as exc:
         raise HybridRetrievalError("Vector") from exc
 

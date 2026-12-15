@@ -3,7 +3,7 @@
 from functools import lru_cache
 from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -83,6 +83,16 @@ class Settings(BaseSettings):
             if normalized_origin not in normalized:
                 normalized.append(normalized_origin)
         return tuple(normalized)
+
+    @model_validator(mode="after")
+    def require_production_postgresql(self) -> "Settings":
+        """Never let a production configuration start without PostgreSQL."""
+        if self.app_env.strip().lower() in {"prod", "production"}:
+            if not self.database_url:
+                raise ValueError("DATABASE_URL is required in production")
+            if self.database_url.lower().startswith("sqlite"):
+                raise ValueError("SQLite DATABASE_URL is not supported in production")
+        return self
 
 
 @lru_cache(maxsize=1)

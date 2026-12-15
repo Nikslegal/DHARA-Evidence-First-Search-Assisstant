@@ -19,19 +19,26 @@ from contextlib import contextmanager
 from alembic import command
 from alembic.config import Config
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.engine import make_url
 
 from app.core.config import Settings, get_settings
 from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
-from app.database.session import create_db_engine, create_session_factory
+from app.database.session import (
+    create_db_engine,
+    create_session_factory,
+    create_sqlite_engine,
+    init_db,
+)
 import app.evidence.engine as evidence_engine
 import app.evidence.source_metadata as source_metadata_module
 from app.evidence.source_metadata import load_source_metadata
+import app.ingestion.postgresql_publisher as publisher_module
+from app.ingestion.postgresql_publisher import publish_sqlite_to_postgresql
 from app.llm import GenerationRequest, GenerationResult
 from app.models.chunks import DocumentChunk
-from app.models.crawl import CrawlUrlState, CrawledDocument
+from app.models.crawl import CrawlUrlState, CrawledDocument, DocumentPage
 from app.retrieval.engine import (
     _postgresql_query_terms,
     search_chunks,
@@ -40,6 +47,7 @@ from app.retrieval.engine import (
 import app.retrieval.hybrid_engine as hybrid_engine
 from app.retrieval.embeddings import EXPECTED_DIMENSION, MODEL_ID
 from app.retrieval.hybrid_engine import HybridRetrievalError, search_chunks_hybrid
+from app.retrieval.vector_backfill import backfill_embedding_vectors
 import app.retrieval.vector_engine as vector_engine
 from app.retrieval.vector_engine import search_chunks_by_vector
 from app.schemas.answer import AnswerRequest
@@ -685,6 +693,286 @@ def test_postgresql_chat_service_uses_real_retrieval_and_metadata(
         assert sqlite_fallbacks == []
     finally:
         _remove_hybrid_fixture(database, normalized_url, document_id)
+
+
+@_REQUIRES_POSTGRES
+def test_sqlite_publish_backfill_hybrid_chat_e2e(
+    database: DatabaseRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = uuid4().hex
+    normalized_url = f"https://fixture.invalid/sqlite-publish-e2e/{marker}"
+    sqlite_path = tmp_path / f"dhara-publish-e2e-{marker}.sqlite3"
+    fetched_at = datetime.now(UTC)
+    fixture_text = (
+        f"fixturelex {marker}: Synthetic indexed fixture; "
+        "the sample service is available."
+    )
+    content_hash = hashlib.sha256(fixture_text.encode("utf-8")).hexdigest()
+    vector_json = json.dumps(_hybrid_vector(), separators=(",", ":"))
+    sqlite_engine = create_sqlite_engine(sqlite_path)
+    published_document_id: int | None = None
+
+    try:
+        init_db(sqlite_engine)
+        sqlite_factory = create_session_factory(sqlite_engine)
+        with sqlite_factory.begin() as session:
+            session.add(
+                CrawlUrlState(
+                    normalized_url=normalized_url,
+                    original_url=normalized_url,
+                    category="pdf",
+                    sitemap_source="synthetic-test-fixture",
+                    lastmod="2026-12-15T00:00:00Z",
+                    status="success",
+                    final_url=f"{normalized_url}.pdf",
+                    canonical_url=normalized_url,
+                    content_type="application/pdf",
+                    content_sha256=content_hash,
+                    fetched_at=fetched_at,
+                )
+            )
+            document = CrawledDocument(
+                normalized_url=normalized_url,
+                source_url=normalized_url,
+                final_url=f"{normalized_url}.pdf",
+                canonical_url=normalized_url,
+                category="pdf",
+                content_type="application/pdf",
+                title="Synthetic SQLite publisher fixture; not bank content",
+                headings_json="[]",
+                published_at="2026-12-01",
+                extracted_text=fixture_text,
+                extractor_used="synthetic-test-fixture",
+                word_count=len(fixture_text.split()),
+                page_count=1,
+                content_sha256=content_hash,
+                fetched_at=fetched_at,
+                pages=[
+                    DocumentPage(
+                        page_number=1,
+                        text=fixture_text,
+                    )
+                ],
+            )
+            session.add(document)
+            session.flush()
+            session.add(
+                DocumentChunk(
+                    document_id=document.id,
+                    chunk_index=0,
+                    chunk_hash=hashlib.sha256(
+                        f"{marker}:chunk:0".encode("utf-8")
+                    ).hexdigest(),
+                    text=fixture_text,
+                    token_count=len(fixture_text.split()),
+                    char_count=len(fixture_text),
+                    source_url=normalized_url,
+                    canonical_url=normalized_url,
+                    title="Synthetic SQLite publisher fixture; not bank content",
+                    category="pdf",
+                    section_heading="Synthetic fixture statement",
+                    page_number=1,
+                    content_sha256=content_hash,
+                    fetched_at=fetched_at,
+                    embedding_model=MODEL_ID,
+                    embedding_dim=EXPECTED_DIMENSION,
+                    embedding_json=vector_json,
+                )
+            )
+        sqlite_engine.dispose()
+
+        retrieval_settings = Settings(
+            _env_file=None,
+            crawler_allowed_hosts=("fixture.invalid",),
+            planned_embedding_model=MODEL_ID,
+            planned_embedding_dim=EXPECTED_DIMENSION,
+        )
+        # A publisher model mismatch deliberately exercises the supported
+        # JSON-to-pgvector backfill path without changing production behavior.
+        publisher_settings = Settings(
+            _env_file=None,
+            planned_embedding_model="fixture/other-publisher-model",
+            planned_embedding_dim=EXPECTED_DIMENSION,
+        )
+        monkeypatch.setattr(
+            publisher_module, "get_settings", lambda: publisher_settings
+        )
+        monkeypatch.setattr(
+            hybrid_engine, "get_settings", lambda: retrieval_settings
+        )
+        monkeypatch.setattr(
+            evidence_engine, "get_settings", lambda: retrieval_settings
+        )
+
+        publish_summary = publish_sqlite_to_postgresql(sqlite_path, database)
+        with database.session() as session:
+            published_document = session.scalar(
+                select(CrawledDocument).where(
+                    CrawledDocument.normalized_url == normalized_url
+                )
+            )
+            assert published_document is not None
+            published_document_id = published_document.id
+            published_chunk = session.scalar(
+                select(DocumentChunk).where(
+                    DocumentChunk.document_id == published_document.id,
+                    DocumentChunk.chunk_index == 0,
+                )
+            )
+            assert published_chunk is not None
+            assert published_chunk.embedding_model == MODEL_ID
+            assert published_chunk.embedding_dim == EXPECTED_DIMENSION
+            assert published_chunk.embedding_json == vector_json
+            assert published_chunk.embedding_vector is None
+            assert published_chunk.source_url == normalized_url
+            assert published_chunk.canonical_url == normalized_url
+            assert published_chunk.page_number == 1
+            assert published_chunk.content_sha256 == content_hash
+            published_chunk_id = published_chunk.id
+
+        assert publish_summary.documents_inserted == 1
+        assert publish_summary.chunks_inserted == 1
+
+        # Backfill scans all null-vector chunks, so do not run it if another
+        # eligible model/dimension row could be modified in this test database.
+        with database.session() as session:
+            other_candidates = session.scalars(
+                select(DocumentChunk.id).where(
+                    DocumentChunk.id != published_chunk_id,
+                    DocumentChunk.embedding_vector.is_(None),
+                    DocumentChunk.embedding_model == MODEL_ID,
+                    DocumentChunk.embedding_dim == EXPECTED_DIMENSION,
+                )
+            ).all()
+        if other_candidates:
+            pytest.skip(
+                "Vector backfill scans globally; unrelated eligible chunks exist."
+            )
+
+        backfill_summary = backfill_embedding_vectors(
+            database,
+            batch_size=100,
+            expected_model=MODEL_ID,
+            expected_dimension=EXPECTED_DIMENSION,
+        )
+        assert backfill_summary.updated == 1
+        with database.session() as session:
+            backfilled_chunk = session.get(DocumentChunk, published_chunk_id)
+            assert backfilled_chunk is not None
+            assert backfilled_chunk.embedding_vector == pytest.approx(
+                _hybrid_vector()
+            )
+
+        sqlite_fallbacks = _install_sqlite_fallback_sentinels(monkeypatch)
+        embedder = _HybridQueryEmbedder(_hybrid_vector())
+        query = f"fixturelex {marker} available"
+
+        lexical_results = search_chunks_postgresql_with_scores(
+            query,
+            top_k=5,
+            database=database,
+        )
+        lexical_fixture = [
+            result for result in lexical_results
+            if result.chunk_id == published_chunk_id
+        ]
+        assert len(lexical_fixture) == 1
+        assert lexical_fixture[0].document_id == published_document_id
+        assert lexical_fixture[0].source_url == normalized_url
+        assert lexical_fixture[0].page_number == 1
+
+        vector_results = search_chunks_by_vector(
+            query,
+            top_k=100,
+            embedder=embedder,
+            database=database,
+        )
+        vector_fixture = [
+            result for result in vector_results
+            if result.chunk_id == published_chunk_id
+        ]
+        assert len(vector_fixture) == 1
+        assert vector_fixture[0].similarity_score == pytest.approx(1.0)
+        assert vector_fixture[0].content_sha256 == content_hash
+
+        hybrid_results = search_chunks_hybrid(
+            query,
+            top_k=100,
+            database=database,
+            embedder=embedder,
+        )
+        hybrid_fixture = [
+            result for result in hybrid_results
+            if result.chunk_id == published_chunk_id
+        ]
+        assert len(hybrid_fixture) == 1
+        assert hybrid_fixture[0].bm25_rank == 1
+        assert hybrid_fixture[0].vector_rank is not None
+        assert hybrid_fixture[0].rrf_score > 0
+
+        provider = _DeterministicChatProvider(
+            "The sample service is available."
+        )
+
+        def retrieve(query_text: str, *, top_k: int, database: DatabaseRuntime):
+            return search_chunks_hybrid(
+                query_text,
+                top_k=top_k,
+                database=database,
+                embedder=embedder,
+            )
+
+        service = ChatService(
+            database=database,
+            provider_factory=lambda: provider,
+            retriever=retrieve,
+            metadata_loader=load_source_metadata,
+        )
+        response = asyncio.run(
+            service.handle_chat(
+                AnswerRequest(
+                    query=query,
+                    requested_language="english",
+                )
+            )
+        )
+
+        assert response.verification.status == "verified"
+        assert response.verification.answer.status == "answered"
+        assert response.evidence.status == "prepared"
+        assert response.evidence.evidence[0].document_id == published_document_id
+        assert response.evidence.evidence[0].chunk_id == published_chunk_id
+        assert response.evidence.evidence[0].source_url == normalized_url
+        assert response.evidence.evidence[0].canonical_url == normalized_url
+        assert response.evidence.evidence[0].page_number == 1
+        assert response.evidence.evidence[0].content_sha256 == content_hash
+        assert response.evidence.citations[0].url == normalized_url
+        assert response.verification.answer.claims[0].citation_ids == (
+            response.evidence.citations[0].citation_id,
+        )
+        assert provider.calls == 2
+        assert provider.closed
+        assert sqlite_fallbacks == []
+    finally:
+        sqlite_engine.dispose()
+        with database.session() as session:
+            document_id = session.scalar(
+                select(CrawledDocument.id).where(
+                    CrawledDocument.normalized_url == normalized_url
+                )
+            )
+        if document_id is not None:
+            _remove_hybrid_fixture(database, normalized_url, document_id)
+        else:
+            with database.transaction() as session:
+                state = session.get(CrawlUrlState, normalized_url)
+                if state is not None:
+                    session.delete(state)
+        sqlite_path.unlink(missing_ok=True)
+        sqlite_path.with_name(f"{sqlite_path.name}-wal").unlink(missing_ok=True)
+        sqlite_path.with_name(f"{sqlite_path.name}-shm").unlink(missing_ok=True)
 
 
 @_REQUIRES_POSTGRES

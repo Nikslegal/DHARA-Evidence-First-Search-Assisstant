@@ -5,11 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.models.chunks  # noqa: F401 - register DocumentChunk with Base.metadata
 from app.models.crawl import Base
+from app.database.runtime import DatabaseUnavailableError
 
 
 def create_sqlite_engine(db_path: Path | str) -> Engine:
@@ -38,18 +41,35 @@ def create_sqlite_engine(db_path: Path | str) -> Engine:
     return engine
 
 
-def create_db_engine(
-    *,
-    database_url: str | None = None,
-    sqlite_path: Path | str = "data/crawl/dhara_crawl.db",
-) -> Engine:
-    """Create a SQLAlchemy engine from DATABASE_URL (PostgreSQL/SQLite) or sqlite_path."""
-    if not database_url:
-        return create_sqlite_engine(sqlite_path)
+def normalize_database_url(database_url: str) -> URL:
+    """Parse a configured URL and select the installed PostgreSQL driver."""
+    if not isinstance(database_url, str) or not database_url.strip():
+        raise ValueError("DATABASE_URL must be explicitly configured")
+    try:
+        url = make_url(database_url)
+    except Exception as exc:
+        raise ValueError("DATABASE_URL is malformed") from exc
+    if url.drivername == "postgresql":
+        return url.set(drivername="postgresql+psycopg")
+    if url.drivername in {"postgresql+psycopg", "sqlite", "sqlite+pysqlite"}:
+        if url.drivername == "sqlite":
+            return url.set(drivername="sqlite+pysqlite")
+        return url
+    raise ValueError(
+        "DATABASE_URL must use PostgreSQL with psycopg or explicit SQLite"
+    )
 
-    if database_url.startswith("sqlite"):
+
+def create_db_engine(database_url: str) -> Engine:
+    """Create an engine for an explicit PostgreSQL or SQLite URL.
+
+    An omitted URL is an error: callers must opt into a database rather than
+    silently falling back to the local crawl database.
+    """
+    url = normalize_database_url(database_url)
+    if url.get_backend_name() == "sqlite":
         engine = create_engine(
-            database_url,
+            url,
             connect_args={"check_same_thread": False},
             future=True,
         )
@@ -62,14 +82,35 @@ def create_db_engine(
 
         return engine
 
-    return create_engine(database_url, pool_pre_ping=True, future=True)
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=10,
+        pool_timeout=30,
+        pool_recycle=1800,
+        future=True,
+    )
 
 
 def init_db(engine: Engine) -> None:
-    """Create any missing database tables safely without dropping existing records."""
+    """Create tables for SQLite tests only; production schemas use Alembic."""
+    if engine.dialect.name != "sqlite":
+        raise RuntimeError("init_db is SQLite-test-only; use Alembic for PostgreSQL")
     Base.metadata.create_all(bind=engine)
 
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     """Return a configured SQLAlchemy sessionmaker bound to engine."""
     return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def verify_database_connection(engine: Engine) -> None:
+    """Check the configured database without exposing driver or URL details."""
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        raise DatabaseUnavailableError(
+            "The configured database could not be reached."
+        ) from None

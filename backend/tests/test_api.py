@@ -9,12 +9,14 @@ import pytest
 
 from app.api.dependencies import get_chat_service
 from app.core.config import Settings
+from app.database.runtime import DatabaseRuntime
+from app.database.session import create_db_engine, create_session_factory
 from app.generation import AnswerProviderError
 from app.main import create_app
 from app.retrieval.hybrid_engine import HybridRetrievalError
 from app.schemas.answer import AnswerRequest
 from app.schemas.retrieval import HybridRetrievedChunk
-from app.services.chat import ChatOrchestrationError
+from app.services.chat import ChatOrchestrationError, ChatService
 from app.verification import VerificationError
 from app.schemas.evidence import EvidenceBundle
 from app.schemas.verification import (
@@ -318,3 +320,39 @@ def test_unexpected_error_does_not_return_traceback_or_exception_detail() -> Non
         response = client.post("/api/v1/chat", json={"query": "Synthetic query"})
     assert response.status_code == 500
     assert "secret traceback detail" not in response.text
+
+
+def test_chat_without_database_returns_clear_unavailable_response() -> None:
+    with TestClient(create_app(settings=Settings(_env_file=None))) as client:
+        response = client.post(
+            "/api/v1/chat",
+            json={"query": "Do not synthesize an answer without a database"},
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Chat requests require an explicitly configured database."
+    }
+
+
+def test_postgresql_chat_returns_explicit_unavailable_status_without_sqlite_fallback() -> None:
+    engine = create_db_engine(
+        "postgresql+psycopg://dhara:unused@example.invalid:5432/dhara"
+    )
+    try:
+        service = ChatService(
+            database=DatabaseRuntime(engine, create_session_factory(engine))
+        )
+        with TestClient(
+            create_app(settings=Settings(_env_file=None), chat_service=service)
+        ) as client:
+            response = client.post(
+                "/api/v1/chat",
+                json={"query": "Do not fall back to SQLite"},
+            )
+        assert response.status_code == 503
+        assert response.json() == {
+            "detail": "PostgreSQL chat retrieval is not implemented in this phase."
+        }
+    finally:
+        engine.dispose()

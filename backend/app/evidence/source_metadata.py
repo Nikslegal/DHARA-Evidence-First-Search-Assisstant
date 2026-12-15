@@ -7,6 +7,11 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
+from app.models.crawl import CrawlUrlState, CrawledDocument
 from app.retrieval.database import resolve_repository_path
 from app.schemas.evidence import SourceMetadata
 
@@ -33,17 +38,52 @@ _SOURCE_METADATA_QUERY = """
 
 
 def load_source_metadata(
-    document_ids: Collection[int], *, db_path: Path | str | None = None
+    document_ids: Collection[int],
+    *,
+    database: DatabaseRuntime | None = None,
+    db_path: Path | str | None = None,
 ) -> dict[int, SourceMetadata]:
-    """Load a batch of source records using SQLite URI ``mode=ro``.
+    """Load provenance through the supplied runtime or legacy SQLite path.
 
-    Non-empty lookups require an explicit database path. The path resolver only
-    resolves that supplied path; it never consults application database settings.
-    Empty lookups return before path validation or connection creation.
+    Application services pass the app-scoped runtime and use SQLAlchemy sessions.
+    The explicit path interface remains for isolated SQLite tests and tooling.
     """
     ids = tuple(dict.fromkeys(document_ids))
     if not ids:
         return {}
+
+    if database is not None:
+        statement = (
+            select(
+                CrawledDocument.id.label("document_id"),
+                CrawledDocument.title.label("title"),
+                CrawledDocument.source_url.label("source_url"),
+                CrawledDocument.final_url.label("final_url"),
+                CrawledDocument.canonical_url.label("canonical_url"),
+                CrawledDocument.published_at.label("published_at"),
+                CrawledDocument.fetched_at.label("fetched_at"),
+                CrawledDocument.content_sha256.label("content_sha256"),
+                CrawlUrlState.lastmod.label("lastmod"),
+                CrawlUrlState.last_modified_header.label("last_modified_header"),
+                CrawlUrlState.etag.label("etag"),
+                CrawlUrlState.final_url.label("url_state_final_url"),
+                CrawlUrlState.canonical_url.label("url_state_canonical_url"),
+            )
+            .outerjoin(
+                CrawlUrlState,
+                CrawledDocument.normalized_url == CrawlUrlState.normalized_url,
+            )
+            .where(CrawledDocument.id.in_(ids))
+        )
+        try:
+            with database.session() as session:
+                rows = session.execute(statement).mappings().all()
+        except SQLAlchemyError:
+            raise DatabaseUnavailableError(
+                "Source provenance could not be loaded from the configured database."
+            ) from None
+        return {row["document_id"]: SourceMetadata(**row) for row in rows}
+
     if db_path is None:
         raise ValueError("db_path is required when document_ids is non-empty")
 

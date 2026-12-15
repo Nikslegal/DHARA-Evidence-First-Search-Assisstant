@@ -46,7 +46,7 @@ DHARA/
 
 Copy `.env.example` to `.env` at the repository root. Fill in `POSTGRES_PASSWORD` and replace `PASSWORD` inside `DATABASE_URL`. `.env` stays on this machine. `.gitignore` excludes it.
 
-### Database and Redis
+### PostgreSQL database
 
 From the repository root, after `.env` exists:
 
@@ -54,7 +54,17 @@ From the repository root, after `.env` exists:
 docker compose --env-file .env -f infra/docker-compose.yml up -d
 ```
 
-Compose starts only local PostgreSQL (`pgvector/pgvector`) and Redis. On first startup, PostgreSQL runs `database/init.sql`, which enables the `vector` extension. Stop the services with:
+Compose starts local PostgreSQL 16 with pgvector, a persistent named volume,
+and a database health check. The PostgreSQL port is bound to loopback only.
+After configuring `DATABASE_URL`, apply the initial PostgreSQL schema and
+enable the vector extension with Alembic:
+
+```powershell
+.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
+```
+
+The migration does not import or alter the existing SQLite database. Stop the
+PostgreSQL service with:
 
 ```powershell
 docker compose --env-file .env -f infra/docker-compose.yml down

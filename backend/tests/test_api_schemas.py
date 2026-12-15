@@ -59,7 +59,12 @@ def test_chat_response_does_not_accept_raw_answer_response_as_verification() -> 
         )
 
 
-def test_cors_origins_default_to_no_cross_origin_allowlist() -> None:
+def test_cors_origins_default_to_no_cross_origin_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A machine-level environment override is explicit configuration, not the
+    # Settings default this test is intended to verify.
+    monkeypatch.delenv("API_CORS_ORIGINS", raising=False)
     assert Settings(_env_file=None).api_cors_origins == ()
 
 

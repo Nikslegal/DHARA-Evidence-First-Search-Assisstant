@@ -23,6 +23,14 @@ fail-closed abstention.
 | `app/schemas` | Shared request, response, and domain schemas |
 | `app/models` and `app/database` | Persistence models and database utilities |
 
+The database foundation supports an explicitly configured PostgreSQL URL and
+an application-scoped SQLAlchemy engine/session factory. PostgreSQL schema
+changes are managed with Alembic (`alembic -c backend/alembic.ini upgrade
+head` from the repository root); `init_db()` is reserved for SQLite tests.
+The current crawler, indexer, BM25/vector retrieval, and source-metadata paths
+still use SQLite and will be moved in later migration phases. PostgreSQL setup
+here does not yet make chat retrieval PostgreSQL-backed.
+
 The chat flow is hybrid retrieval → source metadata loading → evidence
 preparation → answer generation → claim verification. `GET /health` is a
 liveness check only; it does not check database or model readiness.

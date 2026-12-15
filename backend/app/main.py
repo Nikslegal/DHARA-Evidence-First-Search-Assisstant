@@ -8,9 +8,16 @@ from typing import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import Engine
 
 from app.api.routes import router
 from app.core.config import Settings, get_settings
+from app.database.runtime import DatabaseRuntime
+from app.database.session import (
+    create_db_engine,
+    create_session_factory,
+    verify_database_connection,
+)
 from app.services.chat import ChatService
 
 
@@ -32,20 +39,54 @@ def create_app(
 ) -> FastAPI:
     """Create a configured application with one app-scoped ChatService.
 
-    ChatService creates and closes an Ollama provider for each request, so app
-    startup does not initialize a model, database connection, or HTTP client.
-    The lifespan closes the service itself if a future implementation owns
-    long-lived resources.
+    The lifespan creates an app-scoped engine/session factory when a database
+    URL is configured, checks database connectivity, and builds the session
+    factory. It disposes the engine and closes the service at shutdown.
     """
     configured = settings or get_settings()
-    service = chat_service if chat_service is not None else ChatService()
+    if (
+        configured.app_env.strip().lower() in {"prod", "production"}
+        and not configured.database_url
+    ):
+        raise ValueError("DATABASE_URL is required to start DHARA in production")
+    service = chat_service
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        database_engine: Engine | None = None
         try:
+            database_runtime: DatabaseRuntime | None = None
+            if configured.database_url:
+                database_engine = create_db_engine(configured.database_url)
+                verify_database_connection(database_engine)
+                database_runtime = DatabaseRuntime(
+                    engine=database_engine,
+                    session_factory=create_session_factory(database_engine),
+                )
+                _app.state.database_engine = database_engine
+                _app.state.session_factory = database_runtime.session_factory
+            _app.state.database_runtime = database_runtime
+            active_service = (
+                service if service is not None else ChatService(database=database_runtime)
+            )
+            if database_runtime is not None and isinstance(active_service, ChatService):
+                if active_service.database is None:
+                    active_service.bind_database(database_runtime)
+            _app.state.chat_service = active_service
             yield
         finally:
-            await _close_service(service)
+            try:
+                if service is not None:
+                    await _close_service(service)
+                elif "active_service" in locals():
+                    await _close_service(active_service)
+            finally:
+                if database_engine is not None:
+                    database_engine.dispose()
+                _app.state.database_engine = None
+                _app.state.session_factory = None
+                _app.state.database_runtime = None
+                _app.state.chat_service = service
 
     application = FastAPI(
         title="DHARA Evidence-First Search API",
@@ -53,6 +94,9 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.chat_service = service
+    application.state.database_engine = None
+    application.state.session_factory = None
+    application.state.database_runtime = None
     application.include_router(router)
     application.add_middleware(
         CORSMiddleware,

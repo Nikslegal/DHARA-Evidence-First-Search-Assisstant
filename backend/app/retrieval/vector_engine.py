@@ -10,6 +10,7 @@ from typing import Protocol
 from sqlalchemy import select
 
 from app.core.config import get_settings
+from app.database.runtime import DatabaseRuntime
 from app.database.session import create_session_factory, create_sqlite_engine, init_db
 from app.models.chunks import DocumentChunk
 from app.retrieval.database import resolve_database_path, resolve_repository_path
@@ -89,6 +90,7 @@ def search_chunks_by_vector(
     top_k: int = 5,
     db_path: Path | str | None = None,
     embedder: QueryEmbedder | None = None,
+    database: DatabaseRuntime | None = None,
 ) -> list[VectorRetrievedChunk]:
     """Return provenance-preserving chunks ranked by cosine similarity.
 
@@ -110,11 +112,22 @@ def search_chunks_by_vector(
     if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension < 1:
         raise ValueError("embedder must provide a positive integer dimension")
 
-    engine = create_sqlite_engine(resolve_database_path(db_path))
+    if database is not None and database.dialect != "sqlite":
+        raise ValueError("Python cosine retrieval requires an explicit SQLite database")
+    owns_engine = database is None
+    engine = (
+        create_sqlite_engine(resolve_database_path(db_path))
+        if owns_engine
+        else database.engine
+    )
     try:
-        init_db(engine)
-        session_factory = create_session_factory(engine)
-        with session_factory() as session:
+        if owns_engine:
+            init_db(engine)
+            session_factory = create_session_factory(engine)
+        else:
+            session_factory = database.session_factory
+        session_scope = database.session() if database is not None else session_factory()
+        with session_scope as session:
             chunks = session.scalars(select(DocumentChunk)).all()
             candidates = [
                 (chunk, vector)
@@ -172,4 +185,5 @@ def search_chunks_by_vector(
             for similarity, chunk in ranked[:top_k]
         ]
     finally:
-        engine.dispose()
+        if owns_engine:
+            engine.dispose()

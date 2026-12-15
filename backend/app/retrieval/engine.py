@@ -6,10 +6,16 @@ from pathlib import Path
 import re
 
 from sqlalchemy import Connection, text as sql_text
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.database.session import create_sqlite_engine, init_db
 from app.retrieval.database import resolve_database_path
-from app.schemas.retrieval import BM25RetrievedChunk, RetrievedChunk
+from app.schemas.retrieval import (
+    BM25RetrievedChunk,
+    PostgreSQLLexicalRetrievedChunk,
+    RetrievedChunk,
+)
 
 
 _WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
@@ -17,6 +23,12 @@ _FTS_TABLE = "document_chunks_fts"
 _FTS_INSERT_TRIGGER = "document_chunks_fts_insert"
 _FTS_UPDATE_TRIGGER = "document_chunks_fts_update"
 _FTS_DELETE_TRIGGER = "document_chunks_fts_delete"
+
+
+class LexicalRetrievalError(RuntimeError):
+    """Raised when configured lexical retrieval cannot complete safely."""
+
+
 def _initialize_fts(connection: Connection) -> None:
     """Create and backfill the external-content FTS index in the current transaction."""
     fts_exists = connection.exec_driver_sql(
@@ -61,14 +73,24 @@ def search_chunks(
     *,
     top_k: int = 5,
     db_path: Path | str | None = None,
+    database: DatabaseRuntime | None = None,
 ) -> list[RetrievedChunk]:
-    """Return up to top_k chunks matching every query term, ranked with FTS5 BM25.
+    """Return matching chunks using the lexical backend selected by DatabaseRuntime.
 
-    The configured SQLite crawl database is used by default, matching the indexer.
-    Query syntax is reduced to Unicode word tokens, so FTS operators and punctuation
-    supplied by callers are treated as separators rather than query-language syntax.
+    Explicit SQLite callers retain FTS5 BM25. PostgreSQL callers use native
+    full-text search and its ``simple`` configuration; that score is not BM25.
+    Legacy db_path calls remain available for isolated SQLite tooling and tests.
     """
-    scored_chunks = search_chunks_with_scores(query, top_k=top_k, db_path=db_path)
+    if database is not None and database.dialect == "postgresql":
+        return [
+            RetrievedChunk.model_validate(chunk.model_dump(exclude={"ts_rank_cd_score"}))
+            for chunk in search_chunks_postgresql_with_scores(
+                query, top_k=top_k, database=database
+            )
+        ]
+    scored_chunks = search_chunks_with_scores(
+        query, top_k=top_k, db_path=db_path, database=database
+    )
     return [
         RetrievedChunk.model_validate(chunk.model_dump(exclude={"bm25_score"}))
         for chunk in scored_chunks
@@ -80,8 +102,9 @@ def search_chunks_with_scores(
     *,
     top_k: int = 5,
     db_path: Path | str | None = None,
+    database: DatabaseRuntime | None = None,
 ) -> list[BM25RetrievedChunk]:
-    """Return BM25-ranked chunks and their original SQLite BM25 scores."""
+    """Return SQLite FTS5 BM25-ranked chunks with original BM25 scores."""
     if not isinstance(query, str):
         raise TypeError("query must be a string")
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
@@ -91,9 +114,17 @@ def search_chunks_with_scores(
     if not query_terms:
         return []
 
-    engine = create_sqlite_engine(resolve_database_path(db_path))
+    if database is not None and database.dialect != "sqlite":
+        raise ValueError("FTS5 retrieval requires an explicit SQLite database")
+    owns_engine = database is None
+    engine = (
+        create_sqlite_engine(resolve_database_path(db_path))
+        if owns_engine
+        else database.engine
+    )
     try:
-        init_db(engine)
+        if owns_engine:
+            init_db(engine)
         fts_query = " AND ".join(
             '"' + term.replace('"', '""') + '"' for term in query_terms
         )
@@ -117,4 +148,64 @@ def search_chunks_with_scores(
             ).mappings().all()
             return [BM25RetrievedChunk.model_validate(row) for row in rows]
     finally:
-        engine.dispose()
+        if owns_engine:
+            engine.dispose()
+
+
+def search_chunks_postgresql_with_scores(
+    query: str,
+    *,
+    top_k: int = 5,
+    database: DatabaseRuntime | None,
+) -> list[PostgreSQLLexicalRetrievedChunk]:
+    """Search PostgreSQL tsvector rows using parameterized ``plainto_tsquery``.
+
+    The ``simple`` configuration has no English-only stemming or stop-word
+    behavior. It tokenizes across scripts, but is not a Hindi/Hinglish linguistic
+    analyzer; multilingual retrieval quality requires corpus-level evaluation.
+    """
+    if not isinstance(query, str):
+        raise TypeError("query must be a string")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("top_k must be a positive integer")
+    if database is None:
+        raise DatabaseUnavailableError(
+            "PostgreSQL lexical retrieval requires an explicit database runtime."
+        )
+    if database.dialect != "postgresql":
+        raise ValueError("PostgreSQL lexical retrieval requires PostgreSQL")
+
+    # Keep the existing query policy: punctuation is a separator and all unique
+    # Unicode word tokens must match. plainto_tsquery receives data, never SQL.
+    query_terms = list(dict.fromkeys(_WORD_RE.findall(query)))
+    if not query_terms:
+        return []
+
+    statement = sql_text(
+        """
+        WITH query_terms AS (
+            SELECT plainto_tsquery('simple', :query) AS query
+        )
+        SELECT ts_rank_cd(c.search_vector, q.query) AS ts_rank_cd_score,
+               c.id AS chunk_id, c.document_id, c.chunk_index, c.text,
+               c.source_url, c.canonical_url, c.title, c.category,
+               c.section_heading, c.page_number, c.content_sha256, c.fetched_at
+        FROM document_chunks AS c
+        CROSS JOIN query_terms AS q
+        WHERE c.search_vector @@ q.query
+        ORDER BY ts_rank_cd(c.search_vector, q.query) DESC,
+                 c.document_id ASC, c.chunk_index ASC, c.id ASC
+        LIMIT :top_k
+        """
+    )
+    try:
+        with database.session() as session:
+            rows = session.execute(
+                statement,
+                {"query": " ".join(query_terms), "top_k": top_k},
+            ).mappings().all()
+    except SQLAlchemyError:
+        raise DatabaseUnavailableError(
+            "PostgreSQL lexical retrieval could not complete."
+        ) from None
+    return [PostgreSQLLexicalRetrievedChunk.model_validate(row) for row in rows]

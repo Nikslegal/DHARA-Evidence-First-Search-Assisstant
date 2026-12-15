@@ -36,12 +36,16 @@ export function ChatMessage({ message, language }: ChatMessageProps) {
         </span>
         {message.demo ? <span className={styles.chip}>{text.sampleLabel}</span> : null}
       </div>
-      {message.abstained ? (
-        <SafeAbstainMessage title={message.abstainTitle ?? ""} body={message.abstainBody ?? message.text} />
+      {message.state === "abstention" || message.state === "error" || message.abstained ? (
+        <SafeAbstainMessage
+          title={message.state === "error" ? text.errorTitle : message.abstainTitle ?? ""}
+          body={message.state === "error" ? text.errorBody : message.abstainBody ?? message.text}
+        />
       ) : (
         <p className={`${styles.bubble} ${styles.assistantBubble}`}>{message.text}</p>
       )}
-      {message.evidence ? <EvidenceCard cardId={message.id} evidence={message.evidence} language={language} /> : null}
+      {message.citations?.map((citation, index) => <EvidenceCard key={`${citation.evidenceId ?? citation.url}-${index}`} cardId={`${message.id}-${index}`} evidence={citation} language={language} />)}
+      {!message.citations?.length && message.evidence ? <EvidenceCard cardId={message.id} evidence={{ title: message.evidence.title, excerpt: message.evidence.excerpt, url: message.evidence.url ?? "", evidenceId: message.evidence.evidenceId }} language={language} /> : null}
       <time className={styles.time} dateTime={message.createdAt}>
         {time}
       </time>

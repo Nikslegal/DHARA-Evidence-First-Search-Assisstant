@@ -1,24 +1,25 @@
 export type Language = "en" | "hi";
-export type CategoryId =
-  | "all"
-  | "accounts"
-  | "loans"
-  | "cards"
-  | "digital"
-  | "wealth"
-  | "help"
-  | "insights";
+export type CategoryId = "all" | "accounts" | "loans" | "cards" | "digital" | "wealth" | "help" | "insights";
 
-export type EvidenceStatus = "verified" | "sample";
-
+/** A retrieved citation. Retrieval alone does not establish that a claim is verified. */
+export interface Citation {
+  title: string;
+  url: string;
+  evidenceId?: string;
+  excerpt?: string;
+  /** Backend supplied source metadata; absent or invalid values are not inferred. */
+  lastUpdated?: string;
+}
+/** Legacy-shaped sample item used only by the isolated demo provider. */
 export interface Evidence {
-  status: EvidenceStatus;
+  status: "sample";
   title: string;
   excerpt: string;
+  evidenceId?: string;
   url?: string;
-  /** Present only when the answering service verified an official source. */
-  lastVerified?: string;
 }
+
+export type AnswerState = "answer" | "abstention" | "error";
 
 export interface Message {
   id: string;
@@ -26,9 +27,12 @@ export interface Message {
   text: string;
   createdAt: string;
   demo?: boolean;
+  state?: AnswerState;
   abstained?: boolean;
   abstainTitle?: string;
   abstainBody?: string;
+  citations?: Citation[];
+  /** Transitional sample data; never represents claim verification. */
   evidence?: Evidence | null;
 }
 
@@ -50,15 +54,16 @@ export interface ChatRequest {
 export interface FaqItem {
   question: string;
   category: Exclude<CategoryId, "all">;
-  /** Supplied by the API; used for ranking only and never displayed as a popularity claim. */
   queryCount?: number;
 }
 
 export interface AssistantReply {
+  state: AnswerState;
+  abstained?: boolean;
   text: string;
   demo: boolean;
-  abstained: boolean;
   abstainTitle?: string;
   abstainBody?: string;
-  evidence: Evidence | null;
+  citations: Citation[];
+  evidence?: Evidence | null;
 }

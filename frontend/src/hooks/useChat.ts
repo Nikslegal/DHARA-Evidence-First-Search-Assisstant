@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { requestAnswer } from "../services/chatApi";
-import type { AssistantReply, CategoryId, Conversation, Evidence, Language, Message } from "../types/chat";
+import { copy } from "../content/copy";
+import { detectLanguage, toRequestLanguage } from "../utils/detectLanguage";
+import type { AssistantReply, CategoryId, Conversation, Language, Message } from "../types/chat";
 
 const CONVERSATIONS_KEY = "dhara.conversations.v1";
 const LANGUAGE_KEY = "dhara.language.v1";
@@ -32,25 +34,19 @@ function sanitizeMessage(value: unknown): Message | null {
   };
   if (value.demo === true) message.demo = true;
   if (value.abstained === true) message.abstained = true;
+  if (value.state === "answer" || value.state === "abstention" || value.state === "error") message.state = value.state;
   if (typeof value.abstainTitle === "string") message.abstainTitle = value.abstainTitle;
   if (typeof value.abstainBody === "string") message.abstainBody = value.abstainBody;
-  if (isRecord(value.evidence) && (value.evidence.status === "sample" || value.evidence.status === "verified")) {
-    const title = value.evidence.title;
-    const excerpt = value.evidence.excerpt;
-    if (typeof title === "string" && typeof excerpt === "string") {
-      const evidence: Evidence = {
-        status: value.evidence.status,
-        title,
-        excerpt,
-        url: typeof value.evidence.url === "string" ? value.evidence.url : undefined,
-        lastVerified: typeof value.evidence.lastVerified === "string" ? value.evidence.lastVerified : undefined,
-      };
-      const verified =
-        evidence.status === "verified" &&
-        Boolean(evidence.url && /^https?:\/\//i.test(evidence.url) && evidence.lastVerified);
-      if (evidence.status === "sample" || verified) message.evidence = evidence;
-    }
-  }
+  if (Array.isArray(value.citations)) message.citations = value.citations.flatMap((item) => {
+    if (!isRecord(item) || typeof item.title !== "string" || typeof item.url !== "string") return [];
+    return [{
+      title: item.title,
+      url: item.url,
+      evidenceId: typeof item.evidenceId === "string" ? item.evidenceId : undefined,
+      excerpt: typeof item.excerpt === "string" ? item.excerpt : undefined,
+      lastUpdated: typeof item.lastUpdated === "string" ? item.lastUpdated : undefined,
+    }];
+  });
   return message;
 }
 
@@ -181,21 +177,18 @@ export function useChat() {
       try {
         reply = await requestAnswer({
           message: text,
-          language,
+          language: toRequestLanguage(detectLanguage(text)),
           conversationId: targetId,
           category: selectedCategory,
         });
       } catch {
         reply = {
           text: "",
-          demo: true,
-          abstained: true,
-          abstainTitle: language === "hi" ? "उत्तर अभी उपलब्ध नहीं है।" : "A reply isn't available right now.",
-          abstainBody:
-            language === "hi"
-              ? "DHARA उत्तर सेवा तक नहीं पहुँच सकी। कोई सत्यापित उत्तर नहीं दिखाया जा रहा।"
-              : "DHARA could not reach the answering service. No verified answer is shown.",
-          evidence: null,
+          demo: false,
+          state: "error",
+          abstainTitle: copy[language].errorTitle,
+          abstainBody: copy[language].errorBody,
+          citations: [],
         };
       }
 
@@ -205,10 +198,10 @@ export function useChat() {
         text: reply.text,
         createdAt: new Date().toISOString(),
         demo: reply.demo,
-        abstained: reply.abstained,
+        state: reply.state,
         abstainTitle: reply.abstainTitle,
         abstainBody: reply.abstainBody,
-        evidence: reply.evidence,
+        citations: reply.citations,
       };
 
       setConversations((current) =>

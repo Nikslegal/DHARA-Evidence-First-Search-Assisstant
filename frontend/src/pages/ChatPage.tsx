@@ -4,7 +4,7 @@ import { ChatWindow } from "../components/ChatWindow";
 import { Header, type ThemeMode } from "../components/Header";
 import { IconClose } from "../components/Icons";
 import { copy } from "../content/copy";
-import { categoryLabel } from "../content/faqs";
+import { categoryLabel, faqLabel } from "../content/copy";
 import { useChat } from "../hooks/useChat";
 import styles from "./ChatPage.module.css";
 
@@ -45,7 +45,7 @@ export function ChatPage() {
 
   function handleFaq(question: string, faqCategory: typeof category) {
     setCategory(faqCategory);
-    void sendMessage(question, faqCategory);
+    void sendMessage(faqLabel(question, language), faqCategory);
   }
 
   return (
@@ -65,7 +65,7 @@ export function ChatPage() {
         onOpenProfile={() => setProfileOpen(true)}
       />
       <main className={styles.body}>
-        <section className={styles.column} aria-label="DHARA chat">
+        <section className={styles.column} aria-label={text.chatLabel}>
           <ChatWindow
             language={language}
             messages={activeMessages}
@@ -87,15 +87,15 @@ export function ChatPage() {
           <section className={styles.profileCard} role="dialog" aria-modal="true" aria-labelledby="profile-title">
             <button className={styles.profileClose} type="button" aria-label={text.closeHistory} onClick={() => setProfileOpen(false)}><IconClose className={styles.closeIcon} /></button>
             <div className={styles.profileAvatar} aria-hidden="true">D</div>
-            <p className={styles.profileEyebrow}>YOUR DHARA</p>
-            <h2 id="profile-title" className={styles.profileTitle}>Your Profile</h2>
-            <p className={styles.profileBody}>Your DHARA preferences are kept in this browser. Sign-in and personal banking profile services are not connected.</p>
+            <p className={styles.profileEyebrow}>{text.yourDhara}</p>
+            <h2 id="profile-title" className={styles.profileTitle}>{text.profile}</h2>
+            <p className={styles.profileBody}>{text.profileBody}</p>
             <dl className={styles.profileDetails}>
-              <div><dt>Language</dt><dd>{language === "hi" ? "हिन्दी" : "English"}</dd></div>
-              <div><dt>Appearance</dt><dd>{theme === "light" ? "Light mode" : "Dark mode"}</dd></div>
-              <div><dt>Current topic</dt><dd>{categoryLabel(category)}</dd></div>
+              <div><dt>{text.languageName}</dt><dd>{language === "hi" ? text.hindi : text.english}</dd></div>
+              <div><dt>{text.appearance}</dt><dd>{theme === "light" ? text.lightMode : text.darkMode}</dd></div>
+              <div><dt>{text.currentTopic}</dt><dd>{categoryLabel(category, language)}</dd></div>
             </dl>
-            <button className={styles.profileDone} type="button" onClick={() => setProfileOpen(false)}>Done</button>
+            <button className={styles.profileDone} type="button" onClick={() => setProfileOpen(false)}>{text.done}</button>
           </section>
         </div>
       ) : null}

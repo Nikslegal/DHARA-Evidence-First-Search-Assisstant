@@ -44,6 +44,8 @@ export function serviceAbstain(language: Language): AssistantReply {
   if (language === "hi") {
     return {
       text: "",
+      state: "abstention",
+      citations: [],
       demo: false,
       abstained: true,
       abstainTitle: "इस उत्तर के साथ विश्वसनीय आधिकारिक साक्ष्य नहीं मिला।",
@@ -54,6 +56,8 @@ export function serviceAbstain(language: Language): AssistantReply {
   }
   return {
     text: "",
+    state: "abstention",
+    citations: [],
     demo: false,
     abstained: true,
     abstainTitle: "Reliable official evidence was not attached to this reply.",
@@ -68,6 +72,8 @@ export function createDemoReply(message: string, language: Language): AssistantR
     if (language === "hi") {
       return {
         text: "",
+        state: "abstention",
+        citations: [],
         demo: true,
         abstained: true,
         abstainTitle: "मैं इसकी पुष्टि किसी आधिकारिक स्रोत से नहीं कर सकती।",
@@ -78,6 +84,8 @@ export function createDemoReply(message: string, language: Language): AssistantR
     }
     return {
       text: "",
+      state: "abstention",
+      citations: [],
       demo: true,
       abstained: true,
       abstainTitle: "I can't confirm this from an official source.",
@@ -89,6 +97,8 @@ export function createDemoReply(message: string, language: Language): AssistantR
 
   return {
     text: sampleBody(message, language),
+    state: "answer",
+    citations: [],
     demo: true,
     abstained: false,
     evidence: {

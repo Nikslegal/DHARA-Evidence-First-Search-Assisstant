@@ -13,6 +13,7 @@
 .quickMenu { position: absolute; top: calc(100% + 10px); right: 0; width: min(320px, calc(100vw - 28px)); padding: 9px; border: 1px solid var(--line); border-radius: 18px; background: var(--white); box-shadow: 0 16px 48px rgb(53 18 57 / 18%); }
 .menuCaption { margin: 7px 10px 6px; color: var(--purple); font-size: 10px; font-weight: 800; letter-spacing: .12em; }
 .menuItem { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 42px; padding: 0 10px; border-radius: 11px; color: var(--plum); font-size: 13px; font-weight: 650; text-align: left; }
+.menuItem { overflow-wrap: anywhere; }
 .menuItem:hover, .menuSelected { background: var(--lavender); }
 .menuItem > span:first-child:not(.menuMeta):not(.menuChevron) { width: 18px; color: var(--purple); font-size: 17px; text-align: center; }
 .menuIcon { width: 18px; height: 18px; color: var(--purple); }
@@ -35,3 +36,4 @@
   .nav { margin-left: auto; gap: 7px; }
   .quickButton { width: 38px; height: 38px; }
 }
+:global(html[lang="hi"]) .menuCaption { letter-spacing: 0; }

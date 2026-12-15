@@ -1,13 +1,12 @@
 import { useState } from "react";
 import { copy } from "../content/copy";
-import type { Evidence, Language } from "../types/chat";
-import { formatStamp } from "../utils/format";
+import type { Citation, Language } from "../types/chat";
 import { VerificationBadge } from "./VerificationBadge";
 import styles from "./EvidenceCard.module.css";
 
 interface EvidenceCardProps {
   cardId: string;
-  evidence: Evidence;
+  evidence: Citation;
   language: Language;
   defaultOpen?: boolean;
 }
@@ -15,15 +14,16 @@ interface EvidenceCardProps {
 export function EvidenceCard({ cardId, evidence, language, defaultOpen = true }: EvidenceCardProps) {
   const text = copy[language];
   const [open, setOpen] = useState(defaultOpen);
-  const verified = evidence.status === "verified" && Boolean(evidence.url && evidence.lastVerified);
   const panelId = `evidence-${cardId}`;
+  const safeUrl = officialHttpsUrl(evidence.url);
+  const updatedDate = formatUpdatedDate(evidence.lastUpdated, language);
 
   return (
     <section className={styles.card} aria-label={text.evidenceLabel}>
       <div className={styles.top}>
         <VerificationBadge
-          tone={verified ? "verified" : "sample"}
-          label={verified ? text.sourceVerified : text.samplePreview}
+          tone="sample"
+          label={safeUrl ? text.samplePreview : text.sourceUnavailable}
         />
         <button
           type="button"
@@ -38,23 +38,41 @@ export function EvidenceCard({ cardId, evidence, language, defaultOpen = true }:
       <h3 className={styles.title}>{evidence.title}</h3>
       {open ? (
         <div className={styles.body} id={panelId}>
-          <p className={styles.excerpt}>{evidence.excerpt}</p>
-          {verified && evidence.url ? (
+          {evidence.excerpt ? <p className={styles.excerpt}>{evidence.excerpt}</p> : null}
+          {safeUrl ? (
             <p>
-              <a className={styles.link} href={evidence.url} target="_blank" rel="noopener noreferrer">
-                {text.visitSource}
+              <span>{text.visitSource}: </span>
+              <a className={styles.link} href={safeUrl} target="_blank" rel="noopener noreferrer">
+                {safeUrl}
                 <span className="sr-only"> ({text.opensNewTab})</span>
               </a>
             </p>
           ) : (
             <p className={styles.missing}>{text.noSourceLink}</p>
           )}
-          <p className={styles.checked}>
-            <span>{text.lastVerified}: </span>
-            {verified && evidence.lastVerified ? formatStamp(evidence.lastVerified, language) : text.notVerified}
-          </p>
+          {evidence.evidenceId ? <p className={styles.checked}><span>{text.evidenceId}: </span>{evidence.evidenceId}</p> : null}
+          <p className={styles.checked}><span>{text.lastUpdated}: </span>{updatedDate ?? text.lastUpdatedUnavailable}</p>
         </div>
       ) : null}
     </section>
   );
+}
+
+function officialHttpsUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function formatUpdatedDate(raw: string | undefined, language: Language): string | null {
+  if (!raw || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.test(raw)) return null;
+  const date = new Date(raw);
+  if (!Number.isFinite(date.getTime())) return null;
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+  if (dateOnly && date.toISOString().slice(0, 10) !== raw) return null;
+  return new Intl.DateTimeFormat(language === "hi" ? "hi-IN" : "en-IN", { dateStyle: "medium" }).format(date);
 }

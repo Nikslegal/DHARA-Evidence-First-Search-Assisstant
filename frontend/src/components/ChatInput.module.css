@@ -52,6 +52,7 @@
 }
 
 .mic,
+.voiceCancel,
 .send {
   display: inline-flex;
   align-items: center;
@@ -64,6 +65,14 @@
 
 .mic {
   width: 48px;
+  color: var(--plum);
+  background: var(--lavender);
+}
+
+.voiceCancel {
+  width: 36px;
+  min-height: 36px;
+  border-radius: 12px;
   color: var(--plum);
   background: var(--lavender);
 }

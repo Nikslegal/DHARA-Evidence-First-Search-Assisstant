@@ -2,33 +2,24 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { copy } from "../content/copy";
 import type { Language } from "../types/chat";
-import { IconMic, IconSend } from "./Icons";
+import { createBrowserSpeechRecognition, resolveSpeechLocale, SpeechTranscriptBuffer, type SpeechRecognitionLike } from "../services/speechRecognition";
+import { IconClose, IconMic, IconSend } from "./Icons";
 import styles from "./ChatInput.module.css";
 
-interface SpeechResultList {
-  readonly length: number;
-  [index: number]: { readonly [index: number]: { transcript: string } };
-}
+type VoiceState = "idle" | "starting" | "recording" | "processing" | "denied" | "noSpeech" | "error" | "unsupported" | "ready";
 
-interface SpeechRecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  onresult: ((event: { results: SpeechResultList }) => void) | null;
-  onerror: (() => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-function createRecognition(): SpeechRecognitionLike | null {
-  const host = window as Window & {
-    SpeechRecognition?: new () => SpeechRecognitionLike;
-    webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-  };
-  const Recognition = host.SpeechRecognition ?? host.webkitSpeechRecognition;
-  if (!Recognition) return null;
-  return new Recognition();
+function abortRecognition(recognition: SpeechRecognitionLike | null) {
+  if (!recognition) return;
+  recognition.onstart = null;
+  recognition.onresult = null;
+  recognition.onerror = null;
+  recognition.onend = null;
+  try {
+    if (recognition.abort) recognition.abort();
+    else recognition.stop();
+  } catch {
+    /* already stopped */
+  }
 }
 
 interface ChatInputProps {
@@ -40,13 +31,16 @@ interface ChatInputProps {
 
 export function ChatInput({ language, disabled, focusSignal, onSend }: ChatInputProps) {
   const text = copy[language];
+  const voiceText = text;
   const fieldId = useId();
   const statusId = useId();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const [value, setValue] = useState("");
-  const [listening, setListening] = useState(false);
-  const [voiceNote, setVoiceNote] = useState<"unavailable" | "listening" | null>(null);
+  const [voiceState, setVoiceState] = useState<VoiceState>("idle");
+  const hasTranscriptRef = useRef(false);
+  const stopRequestedRef = useRef(false);
+  const draftBeforeRecordingRef = useRef("");
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -61,11 +55,7 @@ export function ChatInput({ language, disabled, focusSignal, onSend }: ChatInput
 
   useEffect(() => {
     return () => {
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        /* already stopped */
-      }
+      abortRecognition(recognitionRef.current);
     };
   }, []);
 
@@ -74,13 +64,8 @@ export function ChatInput({ language, disabled, focusSignal, onSend }: ChatInput
     if (!message || disabled) return;
     onSend(message);
     setValue("");
-    setVoiceNote(null);
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      /* already stopped */
-    }
-    setListening(false);
+    abortRecognition(recognitionRef.current);
+    setVoiceState("idle");
   }
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -96,49 +81,77 @@ export function ChatInput({ language, disabled, focusSignal, onSend }: ChatInput
   }
 
   function toggleVoice() {
-    if (listening) {
+    if (voiceState === "recording") {
+      stopRequestedRef.current = true;
+      setVoiceState("processing");
       try {
         recognitionRef.current?.stop();
       } catch {
         /* already stopped */
       }
-      setListening(false);
-      setVoiceNote(null);
       return;
     }
+    if (voiceState === "processing") return;
 
-    const recognition = createRecognition();
+    const recognition = createBrowserSpeechRecognition();
     if (!recognition) {
-      setVoiceNote("unavailable");
+      setVoiceState("unsupported");
       return;
     }
 
-    recognition.lang = language === "hi" ? "hi-IN" : "en-IN";
-    recognition.interimResults = false;
-    recognition.continuous = false;
+    hasTranscriptRef.current = false;
+    stopRequestedRef.current = false;
+    draftBeforeRecordingRef.current = value;
+    const transcriptBuffer = new SpeechTranscriptBuffer();
+    recognition.lang = resolveSpeechLocale();
+    recognition.interimResults = true;
+    recognition.continuous = true;
+    recognition.onstart = () => setVoiceState("recording");
     recognition.onresult = (event) => {
-      const transcript = event.results[0]?.[0]?.transcript?.trim();
+      const transcript = transcriptBuffer.update(event);
       if (!transcript) return;
-      setValue((current) => (current.trim() ? `${current.trim()} ${transcript}` : transcript));
+      const draft = draftBeforeRecordingRef.current;
+      setValue(draft ? `${draft} ${transcript}` : transcript);
+      hasTranscriptRef.current = true;
+      if (stopRequestedRef.current) setVoiceState("processing");
     };
-    recognition.onerror = () => {
-      setListening(false);
-      setVoiceNote("unavailable");
+    recognition.onerror = (event) => {
+      const error = event.error ?? "";
+      setVoiceState(error === "not-allowed" || error === "service-not-allowed" ? "denied" : error === "no-speech" ? "noSpeech" : "error");
     };
-    recognition.onend = () => setListening(false);
+    recognition.onend = () => setVoiceState((current) => {
+      if (current === "denied" || current === "error" || current === "noSpeech" || current === "unsupported") return current;
+      return hasTranscriptRef.current ? "ready" : stopRequestedRef.current ? "noSpeech" : "idle";
+    });
     recognitionRef.current = recognition;
+    setVoiceState("starting");
     try {
       recognition.start();
-      setListening(true);
-      setVoiceNote("listening");
     } catch {
-      setListening(false);
-      setVoiceNote("unavailable");
+      setVoiceState("error");
     }
   }
 
-  const status =
-    voiceNote === "unavailable" ? text.voiceUnavailable : voiceNote === "listening" ? text.voiceListening : "";
+  function cancelVoice() {
+    abortRecognition(recognitionRef.current);
+    setValue(draftBeforeRecordingRef.current);
+    stopRequestedRef.current = true;
+    setVoiceState("idle");
+  }
+
+  const voiceMessages: Record<VoiceState, string> = {
+    idle: "",
+    starting: voiceText.voiceStarting,
+    recording: voiceText.voiceRecording,
+    processing: voiceText.voiceProcessing,
+    denied: voiceText.voicePermissionDenied,
+    noSpeech: voiceText.voiceNoSpeech,
+    error: voiceText.voiceError,
+    unsupported: voiceText.voiceUnavailable,
+    ready: voiceText.voiceTranscriptReady,
+  };
+  const status = voiceMessages[voiceState];
+  const listening = voiceState === "starting" || voiceState === "recording" || voiceState === "processing";
 
   return (
     <form className={styles.composer} onSubmit={onSubmit}>
@@ -164,13 +177,18 @@ export function ChatInput({ language, disabled, focusSignal, onSend }: ChatInput
           <button
             type="button"
             className={styles.mic}
-            aria-pressed={listening}
-            aria-label={listening ? text.voiceStop : text.voiceStart}
-            disabled={disabled}
+            aria-pressed={voiceState === "recording" || voiceState === "starting"}
+            aria-label={voiceState === "recording" ? text.voiceStop : text.voiceStart}
+            disabled={disabled || voiceState === "starting" || voiceState === "processing"}
             onClick={toggleVoice}
           >
             <IconMic className={styles.icon} />
           </button>
+          {listening ? (
+            <button type="button" className={styles.voiceCancel} aria-label={text.voiceCancel} disabled={disabled} onClick={cancelVoice}>
+              <IconClose className={styles.icon} />
+            </button>
+          ) : null}
           <button type="submit" className={styles.send} aria-label={text.send} disabled={disabled || value.trim() === ""}>
             <span className={styles.sendLabel}>{text.send}</span>
             <IconSend className={styles.icon} />

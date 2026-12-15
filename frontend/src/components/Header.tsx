@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { copy } from "../content/copy";
-import { categoryLabel } from "../content/faqs";
+import { categoryLabel } from "../content/copy";
 import { formatStamp } from "../utils/format";
 import type { CategoryId, Conversation, Language } from "../types/chat";
 import { IconMessages, IconPlus } from "./Icons";
@@ -74,7 +74,7 @@ export function Header({
           <button
             type="button"
             className={styles.quickButton}
-            aria-label="Quick Actions"
+            aria-label={text.quickActions}
             aria-haspopup="true"
             aria-expanded={quickOpen}
             onClick={() => setQuickOpen((open) => !open)}
@@ -83,9 +83,9 @@ export function Header({
           </button>
           {quickOpen ? (
             <div className={styles.quickMenu}>
-              <p className={styles.menuCaption}>YOUR DHARA</p>
-              <button className={styles.menuItem} type="button" onClick={closeAnd(onOpenProfile)}><span aria-hidden="true">◉</span>Your Profile</button>
-              <button className={`${styles.menuItem} ${historyOpen ? styles.menuSelected : ""}`} type="button" aria-expanded={historyOpen} onClick={() => setHistoryOpen((open) => !open)}><IconMessages className={styles.menuIcon} />Conversation History<span className={styles.menuChevron}>{historyOpen ? "⌃" : "›"}</span></button>
+              <p className={styles.menuCaption}>{text.yourDhara}</p>
+              <button className={styles.menuItem} type="button" onClick={closeAnd(onOpenProfile)}><span aria-hidden="true">◉</span>{text.profile}</button>
+              <button className={`${styles.menuItem} ${historyOpen ? styles.menuSelected : ""}`} type="button" aria-expanded={historyOpen} onClick={() => setHistoryOpen((open) => !open)}><IconMessages className={styles.menuIcon} />{text.conversationHistory}<span className={styles.menuChevron}>{historyOpen ? "⌃" : "›"}</span></button>
               {historyOpen ? (
                 <div className={styles.historyPanel}>
                   <p className={styles.historyNote}>{text.historyNote}</p>
@@ -107,10 +107,10 @@ export function Header({
                   )}
                 </div>
               ) : null}
-              <button className={styles.menuItem} type="button" onClick={onThemeToggle}><span aria-hidden="true">{theme === "light" ? "☾" : "☀"}</span>{theme === "light" ? "Dark Mode" : "Light Mode"}<span className={styles.menuMeta}>{theme === "light" ? "OFF" : "ON"}</span></button>
-              <button className={styles.menuItem} type="button" onClick={closeAnd(onHome)}><span aria-hidden="true">⌂</span>Home</button>
-              <button className={`${styles.menuItem} ${styles.newConversation}`} type="button" onClick={closeAnd(onNewConversation)}><IconPlus className={styles.menuIcon} />New Conversation</button>
-              <span className={styles.scopeHint}>Current scope: {categoryLabel(category)}</span>
+              <button className={styles.menuItem} type="button" onClick={onThemeToggle}><span aria-hidden="true">{theme === "light" ? "☾" : "☀"}</span>{theme === "light" ? text.darkMode : text.lightMode}<span className={styles.menuMeta}>{theme === "light" ? text.off : text.on}</span></button>
+              <button className={styles.menuItem} type="button" onClick={closeAnd(onHome)}><span aria-hidden="true">⌂</span>{text.home}</button>
+              <button className={`${styles.menuItem} ${styles.newConversation}`} type="button" onClick={closeAnd(onNewConversation)}><IconPlus className={styles.menuIcon} />{text.newConversation}</button>
+              <span className={styles.scopeHint}>{text.currentScope}: {categoryLabel(category, language)}</span>
             </div>
           ) : null}
         </div>

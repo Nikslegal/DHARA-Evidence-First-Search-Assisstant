@@ -15,11 +15,11 @@ provenance-checked evidence, and runs answer generation and claim verification.
 Synthetic PostgreSQL integration tests exercise this path, including empty
 retrieval abstention.
 
-Crawler and indexer persistence are still SQLite-based. Integrating ingestion
-and indexing with PostgreSQL remains pending; until that work is complete,
-existing SQLite corpus data is not automatically transferred into PostgreSQL.
-An explicit embedding-vector backfill utility is available for validated legacy
-embedding data.
+Crawler and indexer persistence remain SQLite-based. An explicit,
+transactional publishing command transfers crawl state, documents, PDF pages,
+chunks, and validated embeddings into PostgreSQL; it is not run automatically
+at application startup. A separate embedding-vector backfill utility remains
+available for existing PostgreSQL chunks.
 
 AU Bank crawling access has not yet been granted. This repository does not
 claim that real AU Bank pages or policies are indexed or validated. Engineering
@@ -33,7 +33,7 @@ documents, policies, rates, or other bank facts.
 | Crawling and ingestion | Sitemap discovery, crawl policy checks, and document ingestion are implemented with SQLite persistence. |
 | Extraction and chunking | HTML/PDF extraction, text cleaning and normalization, and evidence-preserving chunking prepare documents for indexing. |
 | Embeddings | Local multilingual E5 generates normalized 384-dimensional passage and query embeddings. The SQLite indexer stores passage embeddings as JSON; a separate utility can copy validated embeddings into PostgreSQL `pgvector`. |
-| PostgreSQL storage | Alembic migrations create the PostgreSQL schema, enable the `vector` extension, and add a nullable 384-dimensional vector column. |
+| PostgreSQL storage | Alembic migrations create the PostgreSQL schema, enable the `vector` extension, and add a nullable 384-dimensional vector column; an explicit publisher transfers the SQLite corpus. |
 | Lexical retrieval | PostgreSQL uses a trigger-maintained `tsvector` column, a GIN index, and parameterized full-text search. |
 | Vector retrieval | PostgreSQL uses pgvector cosine similarity over stored embeddings. |
 | Hybrid retrieval | Lexical and vector rankings are fused using equal-weight Reciprocal Rank Fusion (RRF; default `rrf_k=60`). |
@@ -42,9 +42,11 @@ documents, policies, rates, or other bank facts.
 | Frontend | A React, TypeScript, and Vite client calls the FastAPI chat endpoint and displays answers and citation evidence. |
 
 PostgreSQL chat integration does not mean the crawler or indexing pipeline has
-moved off SQLite. Retrieval quality for Hindi and Hinglish, in particular,
-still requires evaluation against an authorized real corpus; PostgreSQL's
-`simple` text-search configuration is not a Hindi linguistic analyzer.
+moved off SQLite. Publishing is a separate manual step; see the
+[backend publishing guide](backend/README.md#sqlite-to-postgresql-publishing).
+Retrieval quality for Hindi and Hinglish, in particular, still requires
+evaluation against an authorized real corpus; PostgreSQL's `simple`
+text-search configuration is not a Hindi linguistic analyzer.
 
 ## Technology
 

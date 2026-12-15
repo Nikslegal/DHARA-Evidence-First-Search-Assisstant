@@ -40,9 +40,10 @@ DHARA currently has two database paths:
   runtime into operations; each operation opens and closes its own SQLAlchemy
   session. PostgreSQL chat retrieval and source-metadata loading are integrated.
 
-Crawler and indexer persistence have **not** been migrated to PostgreSQL.
-PostgreSQL schema support does not make the ingestion pipeline write to
-PostgreSQL.
+Crawler and indexer persistence remain SQLite-based. The explicit publisher
+described below transfers their crawl state, extracted documents, PDF pages,
+chunks, and validated embeddings into PostgreSQL; it does not change where
+the crawler or indexer write.
 
 ### PostgreSQL migrations
 
@@ -138,6 +139,46 @@ existing vectors. The output contains aggregate counts and skip reasons, not
 document or vector contents. Invalid legacy embeddings are skipped, not
 recomputed.
 
+## SQLite-to-PostgreSQL publishing
+
+The publishing service is an explicit, standalone operation. It is not run
+during application startup and does not crawl or generate embeddings. First
+run the SQLite indexer so that source chunks match the latest document content,
+and ensure the PostgreSQL database has been migrated through `head`.
+
+Set `DHARA_PUBLISH_DATABASE_URL` through a secure local environment mechanism
+to the intended PostgreSQL target, then run from the backend directory:
+
+```powershell
+..\.venv\Scripts\python.exe -m app.ingestion.postgresql_publisher --sqlite-db-path data\crawl\dhara_crawl.db
+```
+
+The command requires the explicit PostgreSQL URL and rejects SQLite targets.
+It prints aggregate insert/update counts and embedding skip reasons only; it
+does not print connection URLs, document text, or vectors. The complete
+PostgreSQL write is one transaction and rolls back on failure. Documents map
+by `normalized_url`, never by SQLite document ID. Matching chunks reconcile by
+the PostgreSQL document ID and `chunk_index`; target-only documents are left
+untouched.
+
+Valid embeddings must use the configured model ID and the 384-dimensional
+normalized vector format accepted by retrieval. Missing or invalid embeddings
+are preserved in their legacy metadata fields, are excluded from pgvector,
+and appear in the aggregate skip counts. If source chunk hashes do not match
+their document, publishing aborts; rerun the indexer before retrying.
+
+The synthetic end-to-end PostgreSQL test creates a temporary SQLite source and
+uses only the dedicated `DHARA_TEST_POSTGRES_URL` database. Configure that
+variable securely to the isolated, migrated test database, then run from the
+repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest backend\tests\test_postgresql_publisher.py -q
+```
+
+Without that test URL, the PostgreSQL-specific test is skipped; the remaining
+publisher tests use isolated temporary SQLite databases and run offline.
+
 ## Database environment variables
 
 | Variable | Use |
@@ -145,6 +186,7 @@ recomputed.
 | `DATABASE_URL` | Application database URL. Supports explicit SQLite or PostgreSQL for non-production app use; production requires PostgreSQL. Alembic migrations use this variable and require PostgreSQL. |
 | `DHARA_TEST_POSTGRES_URL` | Dedicated PostgreSQL integration-test database only. Never use the application database. |
 | `DHARA_BACKFILL_DATABASE_URL` | Explicitly selected PostgreSQL database for the standalone vector-backfill utility. Verify the target before invoking it. |
+| `DHARA_PUBLISH_DATABASE_URL` | Explicitly selected PostgreSQL target for standalone SQLite-to-PostgreSQL publishing. Verify the target before invoking it. |
 
 Do not commit environment files or put credentials in documentation, command
 history, or test fixtures.
@@ -206,6 +248,8 @@ PostgreSQL integration coverage is in:
   integration.
 - `tests/test_postgresql_vector_backfill.py` — backfill writes, batching,
   idempotency, and failure handling.
+- `tests/test_postgresql_publisher.py` — source-to-target mapping, transactional
+  reconciliation, and an opt-in synthetic PostgreSQL transfer.
 
 These modules skip tests marked as PostgreSQL-required when
 `DHARA_TEST_POSTGRES_URL` is unset. The lexical and vector-retrieval fixtures
@@ -255,8 +299,8 @@ at `/openapi.json`.
   validated.
 - Test fixtures are synthetic engineering data, not real AU Bank pages,
   policies, rates, or other banking facts.
-- Crawler and indexer persistence remains SQLite-based. PostgreSQL ingestion
-  and indexing integration is pending.
+- Crawler and indexer persistence remains SQLite-based; a manual publishing
+  command transfers their existing data into PostgreSQL.
 - PostgreSQL `simple` lexical search is not a Hindi/Hinglish linguistic
   analyzer. Retrieval quality must be evaluated using an authorized corpus.
 - Claim verification is model-assisted and does not guarantee semantic

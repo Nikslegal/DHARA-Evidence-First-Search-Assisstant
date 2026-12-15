@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import unicodedata
 
 from sqlalchemy import Connection, text as sql_text
 from sqlalchemy.exc import SQLAlchemyError
@@ -27,6 +28,37 @@ _FTS_DELETE_TRIGGER = "document_chunks_fts_delete"
 
 class LexicalRetrievalError(RuntimeError):
     """Raised when configured lexical retrieval cannot complete safely."""
+
+
+def _postgresql_query_terms(query: str) -> list[str]:
+    r"""Split PostgreSQL query text while keeping Unicode marks attached.
+
+    This intentionally does not replace ``_WORD_RE`` in the SQLite FTS5 path.
+    PostgreSQL's text-search parser treats dependent marks and virama as parts of
+    Devanagari tokens, while Python's ``\w`` class excludes those marks.
+    """
+    terms: list[str] = []
+    current: list[str] = []
+
+    def finish_term() -> None:
+        if current:
+            terms.append("".join(current))
+            current.clear()
+
+    for character in query:
+        category = unicodedata.category(character)
+        if character.isalnum():
+            current.append(character)
+        elif current and category.startswith("M"):
+            # Mn/Mc/Me include dependent vowel signs, virama, and other marks.
+            current.append(character)
+        elif current and character in {"\u200c", "\u200d"}:
+            # Preserve optional join controls used in Indic conjunct spellings.
+            current.append(character)
+        else:
+            finish_term()
+    finish_term()
+    return list(dict.fromkeys(terms))
 
 
 def _initialize_fts(connection: Connection) -> None:
@@ -177,7 +209,7 @@ def search_chunks_postgresql_with_scores(
 
     # Keep the existing query policy: punctuation is a separator and all unique
     # Unicode word tokens must match. plainto_tsquery receives data, never SQL.
-    query_terms = list(dict.fromkeys(_WORD_RE.findall(query)))
+    query_terms = _postgresql_query_terms(query)
     if not query_terms:
         return []
 

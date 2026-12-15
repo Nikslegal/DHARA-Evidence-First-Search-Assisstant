@@ -26,7 +26,11 @@ from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.database.session import create_db_engine, create_session_factory
 from app.models.chunks import DocumentChunk
 from app.models.crawl import CrawlUrlState, CrawledDocument
-from app.retrieval.engine import search_chunks, search_chunks_postgresql_with_scores
+from app.retrieval.engine import (
+    _postgresql_query_terms,
+    search_chunks,
+    search_chunks_postgresql_with_scores,
+)
 
 
 _TEST_DATABASE_URL = os.environ.get("DHARA_TEST_POSTGRES_URL")
@@ -34,6 +38,73 @@ _REQUIRES_POSTGRES = pytest.mark.skipif(
     not _TEST_DATABASE_URL,
     reason="set DHARA_TEST_POSTGRES_URL to enable isolated PostgreSQL integration tests",
 )
+
+
+def test_postgresql_tokenizer_preserves_dependent_vowel_signs() -> None:
+    assert _postgresql_query_terms("कृत्रिम परीक्षण") == ["कृत्रिम", "परीक्षण"]
+
+
+def test_postgresql_tokenizer_preserves_devanagari_conjuncts_and_virama() -> None:
+    assert _postgresql_query_terms("क्षेत्र बैंक") == ["क्षेत्र", "बैंक"]
+    # ZWJ may occur after virama in valid conjunct spellings; retain it in-token.
+    assert _postgresql_query_terms("क्\u200dषेत्र") == ["क्\u200dषेत्र"]
+
+
+def test_postgresql_tokenizer_preserves_hinglish_order_and_deduplicates() -> None:
+    assert _postgresql_query_terms("बैंक account खाते account") == [
+        "बैंक",
+        "account",
+        "खाते",
+    ]
+
+
+def test_postgresql_tokenizer_keeps_existing_english_tokenization() -> None:
+    assert _postgresql_query_terms("Alpha_beta alpha-beta 123 alpha") == [
+        "Alpha",
+        "beta",
+        "alpha",
+        "123",
+    ]
+
+
+def test_postgresql_search_binds_complete_hindi_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_db_engine(
+        "postgresql+psycopg://fixture:never-print@example.invalid:5432/dhara_test"
+    )
+    captured: dict[str, object] = {}
+
+    class EmptyResult:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+    class FakeSession:
+        def execute(self, statement, parameters):
+            captured["sql"] = str(statement)
+            captured["parameters"] = parameters
+            return EmptyResult()
+
+    @contextmanager
+    def fake_session():
+        yield FakeSession()
+
+    monkeypatch.setattr(DatabaseRuntime, "session", lambda _self: fake_session())
+    database = DatabaseRuntime(engine, create_session_factory(engine))
+    try:
+        assert search_chunks_postgresql_with_scores(
+            "कृत्रिम परीक्षण", database=database
+        ) == []
+        assert captured["parameters"] == {
+            "query": "कृत्रिम परीक्षण",
+            "top_k": 5,
+        }
+        assert ":query" in captured["sql"]
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture(scope="module")

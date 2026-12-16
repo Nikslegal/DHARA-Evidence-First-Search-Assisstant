@@ -157,7 +157,11 @@ def composed_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         engine=engine,
         session_factory=create_session_factory(engine),
     )
-    settings = Settings(_env_file=None, crawler_allowed_hosts=("fixture.invalid",))
+    settings = Settings(
+        _env_file=None,
+        database_url=None,
+        crawler_allowed_hosts=("fixture.invalid",),
+    )
     # The allowlist is test configuration only; production URL/provenance checks stay on.
     monkeypatch.setattr(evidence_engine, "get_settings", lambda: settings)
     monkeypatch.setattr(hybrid_engine, "get_settings", lambda: settings)
@@ -248,7 +252,10 @@ def test_fastapi_chat_route_uses_isolated_service_and_serializes_real_response(
     composed_service,
 ) -> None:
     service, db_path, _provider = composed_service
-    app = create_app(settings=Settings(_env_file=None), chat_service=service)
+    app = create_app(
+        settings=Settings(_env_file=None, database_url=None),
+        chat_service=service,
+    )
     with TestClient(app) as client:
         response = client.post("/api/v1/chat", json={
             "query": "Is the sample service available?",

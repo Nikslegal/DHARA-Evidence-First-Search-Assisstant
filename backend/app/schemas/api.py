@@ -1,6 +1,7 @@
 """HTTP API response schemas composed from existing DHARA domain schemas."""
 
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
@@ -23,6 +24,37 @@ class ChatResponse(BaseModel):
 
     verification: VerificationResult
     evidence: EvidenceBundle
+    conversation_id: UUID
+
+
+def to_public_chat_response(response: ChatResponse) -> ChatResponse:
+    """Keep the response schema while omitting internal verifier diagnostics."""
+    return ChatResponse(
+        verification=VerificationResult(
+            status=response.verification.status,
+            answer=response.verification.answer,
+            accepted_claims=response.verification.accepted_claims,
+        ),
+        evidence=response.evidence,
+        conversation_id=response.conversation_id,
+    )
+
+
+def serialize_public_chat_snapshot(response: ChatResponse) -> dict[str, Any]:
+    """Serialize only public response fields needed to replay a chat turn."""
+    public_response = to_public_chat_response(response)
+    return {
+        "verification": {
+            "status": public_response.verification.status,
+            "answer": public_response.verification.answer.model_dump(mode="json"),
+            "accepted_claims": [
+                claim.model_dump(mode="json")
+                for claim in public_response.verification.accepted_claims
+            ],
+        },
+        "evidence": public_response.evidence.model_dump(mode="json"),
+        "conversation_id": str(public_response.conversation_id),
+    }
 
 
 class APIErrorResponse(BaseModel):

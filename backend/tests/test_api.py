@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 import pytest
@@ -12,6 +14,7 @@ from app.api.dependencies import get_chat_service
 from app.core.config import Settings
 from app.database.runtime import DatabaseRuntime
 from app.database.session import create_db_engine, create_session_factory
+from app.database.session import create_sqlite_engine, init_db
 from app.generation import AnswerProviderError
 from app.llm import GenerationRequest, GenerationResult
 from app.main import create_app
@@ -19,6 +22,7 @@ from app.retrieval.hybrid_engine import HybridRetrievalError
 from app.schemas.answer import AnswerRequest
 from app.schemas.retrieval import HybridRetrievedChunk
 from app.services.chat import ChatOrchestrationError, ChatService
+from app.services.conversation import ConversationService
 from app.verification import VerificationError
 from app.schemas.evidence import EvidenceBundle
 from app.schemas.verification import (
@@ -86,7 +90,9 @@ def _chat_response(*, verification_status: str = "verified") -> ChatResponse:
             answer=answer,
             accepted_claims=(claim,),
         )
-    return ChatResponse(verification=verification, evidence=evidence)
+    return ChatResponse(
+        verification=verification, evidence=evidence, conversation_id=uuid4()
+    )
 
 
 class FakeChatService:
@@ -108,7 +114,10 @@ class FakeChatService:
 
 def test_application_startup_and_shutdown_close_app_owned_service() -> None:
     service = FakeChatService()
-    app = create_app(settings=Settings(_env_file=None), chat_service=service)  # type: ignore[arg-type]
+    app = create_app(
+        settings=Settings(_env_file=None, database_url=None),
+        chat_service=service,
+    )  # type: ignore[arg-type]
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
         assert service.closed is False
@@ -116,7 +125,9 @@ def test_application_startup_and_shutdown_close_app_owned_service() -> None:
 
 
 def test_get_health_returns_liveness_schema() -> None:
-    with TestClient(create_app(settings=Settings(_env_file=None))) as client:
+    with TestClient(
+        create_app(settings=Settings(_env_file=None, database_url=None))
+    ) as client:
         response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
@@ -124,7 +135,10 @@ def test_get_health_returns_liveness_schema() -> None:
 
 def test_post_chat_returns_existing_verified_response_shape() -> None:
     service = FakeChatService()
-    app = create_app(settings=Settings(_env_file=None), chat_service=service)  # type: ignore[arg-type]
+    app = create_app(
+        settings=Settings(_env_file=None, database_url=None),
+        chat_service=service,
+    )  # type: ignore[arg-type]
     with TestClient(app) as client:
         response = client.post(
             "/api/v1/chat",
@@ -132,6 +146,7 @@ def test_post_chat_returns_existing_verified_response_shape() -> None:
         )
     assert response.status_code == 200
     body = response.json()
+    assert UUID(body["conversation_id"])
     assert body["verification"]["answer"]["status"] == "answered"
     assert body["verification"]["answer"]["claims"][0]["support_status"] == "supported"
     assert body["evidence"]["evidence"][0]["chunk_id"] == 2
@@ -152,7 +167,9 @@ def test_post_chat_returns_existing_verified_response_shape() -> None:
     ],
 )
 def test_chat_request_validation_uses_fastapi_422(payload: dict[str, object]) -> None:
-    with TestClient(create_app(settings=Settings(_env_file=None))) as client:
+    with TestClient(
+        create_app(settings=Settings(_env_file=None, database_url=None))
+    ) as client:
         response = client.post("/api/v1/chat", json=payload)
     assert response.status_code == 422
 
@@ -160,7 +177,7 @@ def test_chat_request_validation_uses_fastapi_422(payload: dict[str, object]) ->
 def test_empty_evidence_and_abstention_are_preserved() -> None:
     abstention = _chat_response(verification_status="abstained")
     app = create_app(
-        settings=Settings(_env_file=None),
+        settings=Settings(_env_file=None, database_url=None),
         chat_service=FakeChatService(abstention),  # type: ignore[arg-type]
     )
     with TestClient(app) as client:
@@ -173,7 +190,7 @@ def test_empty_evidence_and_abstention_are_preserved() -> None:
 def test_verification_failure_is_returned_as_fail_closed_abstention() -> None:
     failed = _chat_response(verification_status="verification_failed")
     app = create_app(
-        settings=Settings(_env_file=None),
+        settings=Settings(_env_file=None, database_url=None),
         chat_service=FakeChatService(failed),  # type: ignore[arg-type]
     )
     with TestClient(app) as client:
@@ -217,7 +234,10 @@ def test_service_failures_map_to_safe_http_errors(
     error: Exception, expected_status: int, expected_detail: str
 ) -> None:
     service = FakeChatService(error=error)
-    app = create_app(settings=Settings(_env_file=None), chat_service=service)  # type: ignore[arg-type]
+    app = create_app(
+        settings=Settings(_env_file=None, database_url=None),
+        chat_service=service,
+    )  # type: ignore[arg-type]
     with TestClient(app) as client:
         response = client.post("/api/v1/chat", json={"query": "Do not echo me"})
     assert response.status_code == expected_status
@@ -228,7 +248,7 @@ def test_service_failures_map_to_safe_http_errors(
 
 def test_dependency_override_injects_fake_chat_service() -> None:
     service = FakeChatService()
-    app = create_app(settings=Settings(_env_file=None))
+    app = create_app(settings=Settings(_env_file=None, database_url=None))
     app.dependency_overrides[get_chat_service] = lambda: service  # type: ignore[assignment]
     with TestClient(app) as client:
         response = client.post("/api/v1/chat", json={"query": "Override works"})
@@ -239,6 +259,7 @@ def test_dependency_override_injects_fake_chat_service() -> None:
 def test_cors_allows_only_configured_origin() -> None:
     settings = Settings(
         _env_file=None,
+        database_url=None,
         api_cors_origins=("http://localhost:5173",),
     )
     with TestClient(create_app(settings=settings)) as client:
@@ -256,25 +277,35 @@ def test_cors_allows_only_configured_origin() -> None:
 
 
 def test_cors_with_no_configured_origins_does_not_reflect_origin() -> None:
-    with TestClient(create_app(settings=Settings(_env_file=None))) as client:
+    with TestClient(
+        create_app(settings=Settings(_env_file=None, database_url=None))
+    ) as client:
         response = client.get("/health", headers={"Origin": "http://localhost:5173"})
     assert "access-control-allow-origin" not in response.headers
 
 
 def test_openapi_documents_chat_success_and_safe_error_responses() -> None:
-    schema = create_app(settings=Settings(_env_file=None)).openapi()
+    schema = create_app(
+        settings=Settings(_env_file=None, database_url=None)
+    ).openapi()
     operation = schema["paths"]["/api/v1/chat"]["post"]
     assert operation["requestBody"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/AnswerRequest"
     }
 
     responses = operation["responses"]
-    assert set(("200", "422", "502", "503", "500")).issubset(responses)
+    assert set(("200", "404", "409", "422", "502", "503", "500")).issubset(responses)
     assert responses["200"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/ChatResponse"
     }
     assert responses["422"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/RequestValidationErrorResponse"
+    }
+    assert responses["404"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/APIErrorResponse"
+    }
+    assert responses["409"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/APIErrorResponse"
     }
     for code in ("500", "502", "503"):
         response = responses[code]
@@ -308,14 +339,16 @@ def test_health_does_not_access_sqlite_or_construct_ollama(monkeypatch) -> None:
 
     monkeypatch.setattr(sqlite3, "connect", unexpected)
     monkeypatch.setattr(OllamaChatProvider, "from_settings", unexpected)
-    with TestClient(create_app(settings=Settings(_env_file=None))) as client:
+    with TestClient(
+        create_app(settings=Settings(_env_file=None, database_url=None))
+    ) as client:
         response = client.get("/health")
     assert response.status_code == 200
 
 
 def test_unexpected_error_does_not_return_traceback_or_exception_detail() -> None:
     app = create_app(
-        settings=Settings(_env_file=None),
+        settings=Settings(_env_file=None, database_url=None),
         chat_service=FakeChatService(error=RuntimeError("secret traceback detail")),  # type: ignore[arg-type]
     )
     with TestClient(app) as client:
@@ -325,7 +358,9 @@ def test_unexpected_error_does_not_return_traceback_or_exception_detail() -> Non
 
 
 def test_chat_without_database_returns_clear_unavailable_response() -> None:
-    with TestClient(create_app(settings=Settings(_env_file=None))) as client:
+    with TestClient(
+        create_app(settings=Settings(_env_file=None, database_url=None))
+    ) as client:
         response = client.post(
             "/api/v1/chat",
             json={"query": "Do not synthesize an answer without a database"},
@@ -337,7 +372,9 @@ def test_chat_without_database_returns_clear_unavailable_response() -> None:
     }
 
 
-def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> None:
+def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback(
+    tmp_path: Path,
+) -> None:
     engine = create_db_engine(
         "postgresql+psycopg://dhara:unused@example.invalid:5432/dhara"
     )
@@ -415,14 +452,25 @@ def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> Non
         return {}
 
     try:
+        conversation_engine = create_sqlite_engine(
+            tmp_path / "postgres-chat-conversations.sqlite3"
+        )
+        init_db(conversation_engine)
+        conversation_database = DatabaseRuntime(
+            conversation_engine, create_session_factory(conversation_engine)
+        )
         service = ChatService(
             database=database,
             provider_factory=lambda: provider,
             retriever=retrieve,
             metadata_loader=load_metadata,
+            conversation_service=ConversationService(conversation_database),
         )
         with TestClient(
-            create_app(settings=Settings(_env_file=None), chat_service=service)
+            create_app(
+                settings=Settings(_env_file=None, database_url=None),
+                chat_service=service,
+            )
         ) as client:
             response = client.post(
                 "/api/v1/chat",
@@ -451,3 +499,5 @@ def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> Non
         assert calls[1][1] is database
     finally:
         engine.dispose()
+        if "conversation_engine" in locals():
+            conversation_engine.dispose()

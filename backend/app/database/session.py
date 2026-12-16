@@ -11,6 +11,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.models.chunks  # noqa: F401 - register DocumentChunk with Base.metadata
+import app.models.conversations  # noqa: F401 - register conversation tables
 from app.models.crawl import Base
 from app.database.runtime import DatabaseUnavailableError
 

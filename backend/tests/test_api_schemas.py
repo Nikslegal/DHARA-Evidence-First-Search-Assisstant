@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
+
+from uuid import uuid4
+
 import pytest
 from pydantic import ValidationError
 
@@ -29,16 +33,19 @@ def test_health_response_defaults_to_liveness_status() -> None:
 
 
 def test_chat_response_composes_existing_verification_and_evidence_schemas() -> None:
+    conversation_id = uuid4()
     response = ChatResponse(
         verification=_abstention_result(),
         evidence=EvidenceBundle(
             status="no_retrieval_results", abstention_reason="no_evidence"
         ),
+        conversation_id=conversation_id,
     )
 
     assert response.verification.status == "abstained"
     assert response.verification.answer.status == "abstained"
     assert response.evidence.status == "no_retrieval_results"
+    assert response.conversation_id == conversation_id
     assert response.model_config["extra"] == "forbid"
 
 

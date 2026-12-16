@@ -12,8 +12,13 @@ from app.schemas.api import (
     ChatResponse,
     HealthResponse,
     RequestValidationErrorResponse,
+    to_public_chat_response,
 )
 from app.services.chat import ChatOrchestrationError, ChatService
+from app.services.conversation import (
+    ConversationUnavailableError,
+    DuplicateMessageError,
+)
 from app.verification import VerificationError
 
 
@@ -43,6 +48,24 @@ _CHAT_ERROR_RESPONSES = {
         "content": {
             "application/json": {
                 "example": {"detail": "The answer could not be verified safely."}
+            }
+        },
+    },
+    404: {
+        "model": APIErrorResponse,
+        "description": "The conversation does not exist or is no longer available.",
+        "content": {
+            "application/json": {
+                "example": {"detail": "The conversation is not available."}
+            }
+        },
+    },
+    409: {
+        "model": APIErrorResponse,
+        "description": "A message key conflicts with prior content or is still processing.",
+        "content": {
+            "application/json": {
+                "example": {"detail": "The message could not be accepted."}
             }
         },
     },
@@ -87,7 +110,18 @@ async def chat(
 ) -> ChatResponse:
     """Run the evidence-first pipeline and return only its verified result."""
     try:
-        return await service.handle_chat(request)
+        response = await service.handle_chat(request)
+        return to_public_chat_response(response)
+    except ConversationUnavailableError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The conversation is not available.",
+        ) from None
+    except DuplicateMessageError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The message could not be accepted.",
+        ) from None
     except DatabaseUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

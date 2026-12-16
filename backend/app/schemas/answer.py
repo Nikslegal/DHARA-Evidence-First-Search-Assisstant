@@ -1,6 +1,7 @@
 """Request and response schemas for evidence-grounded answer generation."""
 
 from typing import Literal
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -34,6 +35,8 @@ class AnswerRequest(BaseModel):
     query: StrictStr = Field(min_length=1, max_length=4000)
     requested_language: AnswerLanguage = "auto"
     max_output_tokens: int = Field(default=512, ge=1, le=2048)
+    conversation_id: UUID | None = None
+    client_message_id: UUID | None = None
 
     @field_validator("query")
     @classmethod

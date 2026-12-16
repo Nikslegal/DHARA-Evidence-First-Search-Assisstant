@@ -1,6 +1,7 @@
 """Persistence models."""
 
 from app.models.chunks import DocumentChunk
+from app.models.conversations import Conversation, ConversationMessage
 from app.models.crawl import (
     Base,
     CrawlRunCheckpoint,
@@ -12,6 +13,8 @@ from app.models.crawl import (
 __all__ = [
     "Base",
     "CrawlRunCheckpoint",
+    "Conversation",
+    "ConversationMessage",
     "CrawlUrlState",
     "CrawledDocument",
     "DocumentChunk",

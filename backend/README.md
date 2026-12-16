@@ -61,6 +61,8 @@ The migrations are:
 | `0001_initial_pg` | Creates the PostgreSQL DHARA tables and enables the `vector` extension. |
 | `0002_postgresql_lexical_search` | Adds `document_chunks.search_vector` as `tsvector`, populates it for existing rows, maintains it with a text-update trigger, and creates a GIN index. |
 | `0003_pgvector_embedding_vector` | Adds nullable `document_chunks.embedding_vector` using `Vector(384)`. It preserves existing data and does not populate vectors. |
+| `0004_conversations` | Adds expiring conversations and ordered message history with generated UUIDs. |
+| `0005_idempotent_chat_responses` | Adds response snapshots and processing leases for safe idempotent request replay. |
 
 The migration's `search_vector` population is a lexical-search setup step; it
 is separate from embedding backfill. `init_db()` is SQLite-only and must not be
@@ -106,6 +108,15 @@ missing or unsupported runtime is rejected. For each request, it:
 No evidence, invalid provenance, or insufficiently supported claims result in
 abstention. Providers are closed after each request. The API does not expose
 the unchecked generated draft.
+
+Each chat request creates a server-side conversation when `conversation_id`
+is omitted, then returns its ID. Existing IDs must refer to an unexpired
+conversation. History is bounded to the most recent 12 messages, and only prior
+user questions are used to resolve follow-up references; previous assistant
+answers and citations are never retrieval evidence. Every turn runs fresh
+retrieval and citation verification. User messages and final safe assistant
+responses are persisted, while failed generation and verification drafts are
+not.
 
 ## Local Ollama answer generation
 
@@ -344,16 +355,31 @@ and are removed individually.
 check database or model readiness.
 
 `POST /api/v1/chat` accepts an `AnswerRequest` with `query`,
-`requested_language` (`auto`, `english`, `hindi`, or `hinglish`), and
-`max_output_tokens`. It returns a `ChatResponse` with two top-level fields:
+`requested_language` (`auto`, `english`, `hindi`, or `hinglish`),
+`max_output_tokens`, and optional `conversation_id` and `client_message_id`.
+Omitted language inherits a conversation's saved preference when present;
+explicit `auto` clears the saved preference and performs per-turn detection.
+Clients that omit `conversation_id` continue to start a new conversation.
+When a client supplies `client_message_id`, completed responses are replayed
+from their persisted response snapshot; a duplicate request still in progress
+receives HTTP 409, while failed requests can be retried. Completed legacy
+messages created before response snapshots were added cannot be replayed and
+return HTTP 409; clients must use a new `client_message_id` to start a fresh
+turn rather than regenerate an answer with missing evidence or citations. The
+response adds
+`conversation_id` to the existing
+`ChatResponse` fields:
 
-- `verification`: answer status, verified answer, accepted claims, citations,
-  and verification audit details.
+- `conversation_id`: server-generated UUID to send with subsequent turns.
+- `verification`: answer status, safe answer, accepted claims, and citations.
+- Internal verifier diagnostics are not included in the API response or replay
+  snapshot.
 - `evidence`: evidence-bundle status, provenance-bearing evidence items,
   citations, and any abstention details.
 
 The raw, unverified generation result is not returned as the answer. Request
-validation failures use HTTP 422; raised database, retrieval, generation, or
+validation failures use HTTP 422; unknown or expired conversation IDs use a
+generic HTTP 404; raised database, retrieval, generation, or
 verification availability errors use 503; orchestration contract failures use
 502; unexpected failures use a sanitized 500 response. A verifier failure can
 also be returned as a fail-closed `verification_failed` ChatResponse. Internal
@@ -384,5 +410,9 @@ at `/openapi.json`.
 - Claim verification is model-assisted and does not guarantee semantic
   correctness or truth. Chat generation requires the configured local Ollama
   service/model; model availability or response quality is not guaranteed.
+- Conversation IDs are bearer capabilities because authentication and
+  conversation ownership checks are not implemented. Possession of an ID can
+  allow follow-up requests to access that conversation's context; UUID
+  unpredictability is not authorization or user-level isolation.
 - CORS allows no browser origins by default. Configure exact client origins;
   wildcard origins are not supported.

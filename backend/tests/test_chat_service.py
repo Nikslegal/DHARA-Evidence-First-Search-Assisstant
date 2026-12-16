@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 
@@ -16,8 +18,14 @@ from app.llm import GenerationRequest, GenerationResult
 from app.schemas.answer import AnswerRequest
 from app.schemas.retrieval import HybridRetrievedChunk
 from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
-from app.database.session import create_db_engine, create_session_factory
+from app.database.session import (
+    create_db_engine,
+    create_session_factory,
+    create_sqlite_engine,
+    init_db,
+)
 from app.services.chat import ChatOrchestrationError, ChatService
+from app.services.conversation import ConversationService
 
 
 STAMP = datetime(2025, 1, 2, tzinfo=UTC)
@@ -114,6 +122,7 @@ class ProviderFactory:
 
 def _service(
     *,
+    conversation_database: DatabaseRuntime,
     chunks: list[HybridRetrievedChunk] | None = None,
     provider_factory: ProviderFactory | None = None,
     retriever=None,
@@ -137,6 +146,7 @@ def _service(
         "retriever": retriever or retrieve,
         "metadata_loader": metadata_loader or load_metadata,
         "evidence_builder": evidence_builder,
+        "conversation_service": ConversationService(conversation_database),
     }
     if answer_generator is not None:
         kwargs["answer_generator"] = answer_generator
@@ -145,10 +155,26 @@ def _service(
     return ChatService(**kwargs)
 
 
-def test_successful_orchestration_returns_verified_answer_and_provenance() -> None:
+@pytest.fixture
+def conversation_database(tmp_path: Path) -> Iterator[DatabaseRuntime]:
+    engine = create_sqlite_engine(tmp_path / "chat-service.sqlite3")
+    init_db(engine)
+    database = DatabaseRuntime(engine, create_session_factory(engine))
+    try:
+        yield database
+    finally:
+        engine.dispose()
+
+
+def test_successful_orchestration_returns_verified_answer_and_provenance(
+    conversation_database: DatabaseRuntime,
+) -> None:
     factory = ProviderFactory()
     result = asyncio.run(
-        _service(provider_factory=factory).handle_chat(
+        _service(
+            conversation_database=conversation_database,
+            provider_factory=factory,
+        ).handle_chat(
             AnswerRequest(query="What does the synthetic fixture say?")
         )
     )
@@ -164,10 +190,16 @@ def test_successful_orchestration_returns_verified_answer_and_provenance() -> No
     assert factory.provider.closed
 
 
-def test_empty_retrieval_abstains_without_provider_calls() -> None:
+def test_empty_retrieval_abstains_without_provider_calls(
+    conversation_database: DatabaseRuntime,
+) -> None:
     factory = ProviderFactory()
     result = asyncio.run(
-        _service(chunks=[], provider_factory=factory).handle_chat(
+        _service(
+            conversation_database=conversation_database,
+            chunks=[],
+            provider_factory=factory,
+        ).handle_chat(
             AnswerRequest(query="Unmatched synthetic question")
         )
     )
@@ -177,10 +209,13 @@ def test_empty_retrieval_abstains_without_provider_calls() -> None:
     assert factory.provider is not None and factory.provider.calls == 0
 
 
-def test_invalid_provenance_abstains_without_provider_calls() -> None:
+def test_invalid_provenance_abstains_without_provider_calls(
+    conversation_database: DatabaseRuntime,
+) -> None:
     factory = ProviderFactory()
     result = asyncio.run(
         _service(
+            conversation_database=conversation_database,
             chunks=[_chunk(source_url="https://outside.invalid/fixture")],
             provider_factory=factory,
         ).handle_chat(AnswerRequest(query="What does this fixture say?"))
@@ -191,30 +226,45 @@ def test_invalid_provenance_abstains_without_provider_calls() -> None:
     assert factory.provider is not None and factory.provider.calls == 0
 
 
-def test_generation_failure_propagates_and_closes_provider() -> None:
+def test_generation_failure_propagates_and_closes_provider(
+    conversation_database: DatabaseRuntime,
+) -> None:
     factory = ProviderFactory(fail_on_call=1)
     with pytest.raises(AnswerProviderError, match="provider failed"):
         asyncio.run(
-            _service(provider_factory=factory).handle_chat(
+            _service(
+                conversation_database=conversation_database,
+                provider_factory=factory,
+            ).handle_chat(
                 AnswerRequest(query="Synthetic question")
             )
         )
     assert factory.provider is not None and factory.provider.closed
 
 
-def test_provider_configuration_failure_is_reported_as_safe_generation_error() -> None:
+def test_provider_configuration_failure_is_reported_as_safe_generation_error(
+    conversation_database: DatabaseRuntime,
+) -> None:
     def unavailable_provider():
         raise ValueError("private local endpoint configuration")
 
-    service = _service(provider_factory=unavailable_provider)
+    service = _service(
+        conversation_database=conversation_database,
+        provider_factory=unavailable_provider,
+    )
     with pytest.raises(AnswerProviderError, match="provider is unavailable"):
         asyncio.run(service.handle_chat(AnswerRequest(query="Synthetic question")))
 
 
-def test_verification_provider_failure_returns_fail_closed_abstention() -> None:
+def test_verification_provider_failure_returns_fail_closed_abstention(
+    conversation_database: DatabaseRuntime,
+) -> None:
     factory = ProviderFactory(fail_on_call=2)
     result = asyncio.run(
-        _service(provider_factory=factory).handle_chat(
+        _service(
+            conversation_database=conversation_database,
+            provider_factory=factory,
+        ).handle_chat(
             AnswerRequest(query="Synthetic question")
         )
     )
@@ -224,10 +274,15 @@ def test_verification_provider_failure_returns_fail_closed_abstention() -> None:
     assert factory.provider is not None and factory.provider.closed
 
 
-def test_partial_verification_exposes_only_supported_claim_as_final_answer() -> None:
+def test_partial_verification_exposes_only_supported_claim_as_final_answer(
+    conversation_database: DatabaseRuntime,
+) -> None:
     factory = ProviderFactory(two_claims=True)
     result = asyncio.run(
-        _service(provider_factory=factory).handle_chat(
+        _service(
+            conversation_database=conversation_database,
+            provider_factory=factory,
+        ).handle_chat(
             AnswerRequest(query="Synthetic question")
         )
     )
@@ -237,7 +292,9 @@ def test_partial_verification_exposes_only_supported_claim_as_final_answer() -> 
     assert [claim.claim_id for claim in result.verification.unresolved_claims] == ["c2"]
 
 
-def test_retrieval_and_metadata_receive_the_same_database_dependency() -> None:
+def test_retrieval_and_metadata_receive_the_same_database_dependency(
+    conversation_database: DatabaseRuntime,
+) -> None:
     calls: list[tuple[str, object]] = []
     database = SimpleNamespace(dialect="sqlite")
 
@@ -253,6 +310,7 @@ def test_retrieval_and_metadata_receive_the_same_database_dependency() -> None:
 
     asyncio.run(
         _service(
+            conversation_database=conversation_database,
             retriever=retrieve,
             metadata_loader=metadata,
             database=database,
@@ -264,7 +322,9 @@ def test_retrieval_and_metadata_receive_the_same_database_dependency() -> None:
     ]
 
 
-def test_synchronous_retrieval_runs_outside_the_async_event_loop() -> None:
+def test_synchronous_retrieval_runs_outside_the_async_event_loop(
+    conversation_database: DatabaseRuntime,
+) -> None:
     started = threading.Event()
     release = threading.Event()
 
@@ -275,7 +335,10 @@ def test_synchronous_retrieval_runs_outside_the_async_event_loop() -> None:
 
     async def run() -> None:
         task = asyncio.create_task(
-            _service(retriever=blocking_retriever).handle_chat(
+            _service(
+                conversation_database=conversation_database,
+                retriever=blocking_retriever,
+            ).handle_chat(
                 AnswerRequest(query="Synthetic question")
             )
         )
@@ -288,28 +351,39 @@ def test_synchronous_retrieval_runs_outside_the_async_event_loop() -> None:
     asyncio.run(run())
 
 
-def test_verifier_contract_violation_is_rejected() -> None:
+def test_verifier_contract_violation_is_rejected(
+    conversation_database: DatabaseRuntime,
+) -> None:
     async def invalid_verifier(*_args, **_kwargs):
         return object()
 
     with pytest.raises(ChatOrchestrationError, match="invalid result type"):
         asyncio.run(
-            _service(answer_verifier=invalid_verifier).handle_chat(
+            _service(
+                conversation_database=conversation_database,
+                answer_verifier=invalid_verifier,
+            ).handle_chat(
                 AnswerRequest(query="Synthetic question")
             )
         )
 
 
-def test_no_raw_unverified_answer_is_returned() -> None:
+def test_no_raw_unverified_answer_is_returned(
+    conversation_database: DatabaseRuntime,
+) -> None:
     result = asyncio.run(
-        _service().handle_chat(AnswerRequest(query="Synthetic question"))
+        _service(conversation_database=conversation_database).handle_chat(
+            AnswerRequest(query="Synthetic question")
+        )
     )
     assert result.verification.answer.status == "answered"
     assert result.verification.answer.claims[0].support_status == "supported"
     assert not hasattr(result, "answer")
 
 
-def test_postgresql_database_never_falls_back_to_sqlite_retrieval() -> None:
+def test_postgresql_database_never_falls_back_to_sqlite_retrieval(
+    conversation_database: DatabaseRuntime,
+) -> None:
     engine = create_db_engine(
         "postgresql+psycopg://dhara:unused@example.invalid:5432/dhara"
     )
@@ -330,6 +404,7 @@ def test_postgresql_database_never_falls_back_to_sqlite_retrieval() -> None:
     try:
         result = asyncio.run(
             _service(
+                conversation_database=conversation_database,
                 provider_factory=factory,
                 retriever=retrieve,
                 metadata_loader=metadata,

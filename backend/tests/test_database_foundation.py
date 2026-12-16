@@ -24,12 +24,12 @@ from app.main import create_app
 
 
 def test_database_url_is_optional_outside_production() -> None:
-    assert Settings(_env_file=None).database_url is None
+    assert Settings(_env_file=None, database_url=None).database_url is None
 
 
 def test_production_requires_a_non_sqlite_database_url() -> None:
     with pytest.raises(ValueError, match="DATABASE_URL is required"):
-        Settings(_env_file=None, app_env="production")
+        Settings(_env_file=None, app_env="production", database_url=None)
     with pytest.raises(ValueError, match="SQLite DATABASE_URL"):
         Settings(
             _env_file=None,
@@ -134,7 +134,7 @@ def test_configured_engine_and_session_factory_are_app_scoped_and_disposed(
 def test_app_refuses_production_configuration_without_database() -> None:
     # Settings validation rejects this before the application can silently choose SQLite.
     with pytest.raises(ValueError, match="DATABASE_URL is required"):
-        Settings(_env_file=None, app_env="production")
+        Settings(_env_file=None, app_env="production", database_url=None)
 
 
 def test_create_sqlite_engine_remains_available_to_existing_offline_tests(

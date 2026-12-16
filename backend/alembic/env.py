@@ -9,6 +9,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.core.config import get_settings
 import app.models.chunks  # noqa: F401 - register all ORM tables
+import app.models.conversations  # noqa: F401 - register conversation tables
 from app.models.crawl import Base
 from app.database.session import normalize_database_url
 

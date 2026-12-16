@@ -10,6 +10,10 @@ import os
 from pathlib import Path
 import sys
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from alembic.script.revision import RevisionError
+from alembic.util.exc import CommandError
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.engine import URL
@@ -40,12 +44,18 @@ PUBLISH_DATABASE_URL_ENV = "DHARA_PUBLISH_DATABASE_URL"
 PUBLISH_EXPECTED_DATABASE_ENV = "DHARA_PUBLISH_EXPECTED_DATABASE"
 EXPECTED_ALEMBIC_REVISION = "0003_pgvector_embedding_vector"
 _PUBLISH_ADVISORY_LOCK_KEY = 0x4448415241505542  # "DHARAPUB"
-_REQUIRED_SOURCE_TABLES = {
+_REQUIRED_SOURCE_TABLES = frozenset({
     "crawl_urls",
     "crawled_documents",
     "document_pages",
     "document_chunks",
-}
+})
+_REQUIRED_POSTGRES_TABLES = frozenset({
+    "crawl_urls",
+    "crawled_documents",
+    "document_pages",
+    "document_chunks",
+})
 
 
 @dataclass(slots=True)
@@ -106,6 +116,38 @@ def _update_changed_fields(entity: object, values: dict[str, object]) -> bool:
     return changed
 
 
+def _revision_has_required_ancestor(revision: str) -> bool:
+    """Return whether a known migration descends from the publisher base schema."""
+    try:
+        script_directory = ScriptDirectory.from_config(
+            Config(str(BACKEND_DIR / "alembic.ini"))
+        )
+        pending = [script_directory.get_revision(revision)]
+    except (CommandError, RevisionError):
+        return False
+
+    visited: set[str] = set()
+    while pending:
+        script = pending.pop()
+        if script.revision in visited:
+            continue
+        visited.add(script.revision)
+        if script.revision == EXPECTED_ALEMBIC_REVISION:
+            return True
+
+        down_revisions = script.down_revision
+        if down_revisions is None:
+            continue
+        if isinstance(down_revisions, str):
+            down_revisions = (down_revisions,)
+        for down_revision in down_revisions:
+            try:
+                pending.append(script_directory.get_revision(down_revision))
+            except (CommandError, RevisionError):
+                return False
+    return False
+
+
 def _read_embedding(
     chunk: DocumentChunk,
     *,
@@ -143,15 +185,18 @@ def _sync_url_states(source_session, target_session, summary: PublishSummary) ->
 
 
 def _validate_postgresql_target(connection, *, expected_database_name: str) -> None:
-    """Fail closed unless this is the explicitly named database at the known head."""
+    """Fail closed unless this named database has the publisher base schema."""
     actual_database = connection.execute(text("SELECT current_database()")).scalar_one()
     if actual_database != expected_database_name:
         raise ValueError("PostgreSQL publishing target database identity mismatch.")
-    if not inspect(connection).has_table("alembic_version"):
+    inspector = inspect(connection)
+    if not inspector.has_table("alembic_version"):
         raise ValueError("PostgreSQL publishing target has no Alembic revision table.")
+    if any(not inspector.has_table(table) for table in _REQUIRED_POSTGRES_TABLES):
+        raise ValueError("PostgreSQL publishing target is missing required base schema tables.")
     revisions = connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
-    if revisions != [EXPECTED_ALEMBIC_REVISION]:
-        raise ValueError("PostgreSQL publishing target is not at the expected Alembic revision.")
+    if len(revisions) != 1 or not _revision_has_required_ancestor(revisions[0]):
+        raise ValueError("PostgreSQL publishing target is not at a supported Alembic revision.")
 
 
 def _sync_pages(

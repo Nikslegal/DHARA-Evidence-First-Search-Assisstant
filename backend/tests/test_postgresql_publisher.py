@@ -497,15 +497,132 @@ def test_publisher_rejects_wrong_database_identity(monkeypatch: pytest.MonkeyPat
         )
 
 
-def test_publisher_rejects_incorrect_alembic_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_publisher_rejects_missing_base_schema_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.ingestion.postgresql_publisher as publisher_module
+
+    monkeypatch.setattr(
+        publisher_module,
+        "inspect",
+        lambda _conn: SimpleNamespace(has_table=lambda table: table != "document_chunks"),
+    )
+    with pytest.raises(ValueError, match="missing required base schema tables"):
+        _validate_postgresql_target(
+            _FakeConnection("dhara_test", [EXPECTED_ALEMBIC_REVISION]),
+            expected_database_name="dhara_test",
+        )
+
+
+def test_publisher_checks_actual_postgresql_publishing_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.ingestion.postgresql_publisher as publisher_module
+
+    checked_tables: list[str] = []
+    monkeypatch.setattr(
+        publisher_module,
+        "inspect",
+        lambda _conn: SimpleNamespace(
+            has_table=lambda table: checked_tables.append(table) or True
+        ),
+    )
+    _validate_postgresql_target(
+        _FakeConnection("dhara_test", [EXPECTED_ALEMBIC_REVISION]),
+        expected_database_name="dhara_test",
+    )
+
+    expected_tables = {
+        "alembic_version",
+        "crawl_urls",
+        "crawled_documents",
+        "document_pages",
+        "document_chunks",
+    }
+    assert set(checked_tables) == expected_tables
+    assert publisher_module._REQUIRED_SOURCE_TABLES == expected_tables - {"alembic_version"}
+    assert publisher_module._REQUIRED_POSTGRES_TABLES == expected_tables - {"alembic_version"}
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        "0003_pgvector_embedding_vector",
+        "0004_conversations",
+        "0005_idempotent_chat_responses",
+    ],
+)
+def test_publisher_accepts_supported_alembic_revisions(
+    monkeypatch: pytest.MonkeyPatch,
+    revision: str,
+) -> None:
     import app.ingestion.postgresql_publisher as publisher_module
 
     monkeypatch.setattr(publisher_module, "inspect", lambda _conn: SimpleNamespace(has_table=lambda _: True))
-    with pytest.raises(ValueError, match="expected Alembic revision"):
+    _validate_postgresql_target(
+        _FakeConnection("dhara_test", [revision]),
+        expected_database_name="dhara_test",
+    )
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        "0001_initial_pg",
+        "0002_postgresql_lexical_search",
+        "unknown_revision",
+    ],
+)
+def test_publisher_rejects_older_or_unknown_alembic_revisions(
+    monkeypatch: pytest.MonkeyPatch,
+    revision: str,
+) -> None:
+    import app.ingestion.postgresql_publisher as publisher_module
+
+    monkeypatch.setattr(publisher_module, "inspect", lambda _conn: SimpleNamespace(has_table=lambda _: True))
+    with pytest.raises(ValueError, match="supported Alembic revision"):
         _validate_postgresql_target(
-            _FakeConnection("dhara_test", ["0002_postgresql_lexical_search"]),
+            _FakeConnection("dhara_test", [revision]),
             expected_database_name="dhara_test",
         )
+
+
+@pytest.mark.parametrize(
+    "revisions",
+    [
+        [],
+        ["0003_pgvector_embedding_vector", "0005_idempotent_chat_responses"],
+    ],
+)
+def test_publisher_rejects_empty_or_multiple_revision_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    revisions: list[str],
+) -> None:
+    import app.ingestion.postgresql_publisher as publisher_module
+
+    monkeypatch.setattr(publisher_module, "inspect", lambda _conn: SimpleNamespace(has_table=lambda _: True))
+    with pytest.raises(ValueError, match="supported Alembic revision"):
+        _validate_postgresql_target(
+            _FakeConnection("dhara_test", revisions),
+            expected_database_name="dhara_test",
+        )
+
+
+def test_revision_ancestry_fails_closed_when_migration_graph_is_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.ingestion.postgresql_publisher as publisher_module
+    from alembic.util.exc import CommandError
+
+    def invalid_graph(_config):
+        raise CommandError("invalid migration graph")
+
+    monkeypatch.setattr(
+        publisher_module,
+        "ScriptDirectory",
+        SimpleNamespace(from_config=invalid_graph),
+    )
+    assert publisher_module._revision_has_required_ancestor(
+        "0005_idempotent_chat_responses"
+    ) is False
 
 
 def test_source_file_must_exist(

@@ -9,9 +9,10 @@ import styles from "./ChatMessage.module.css";
 interface ChatMessageProps {
   message: Message;
   language: Language;
+  onRetry?: (messageId: string) => void;
 }
 
-export function ChatMessage({ message, language }: ChatMessageProps) {
+export function ChatMessage({ message, language, onRetry }: ChatMessageProps) {
   const text = copy[language];
   const time = formatClock(message.createdAt, language);
 
@@ -31,6 +32,7 @@ export function ChatMessage({ message, language }: ChatMessageProps) {
 
   const displayableAnswer = isDisplayableAnswer(message);
   const displayableAbstention = message.state === "abstention" && message.verification === "abstained";
+  const displayableError = !displayableAnswer && !displayableAbstention;
   const visibleCitations = displayableAnswer
     ? (message.citations ?? []).filter(isDisplayableCitation)
     : [];
@@ -53,8 +55,16 @@ export function ChatMessage({ message, language }: ChatMessageProps) {
           body={message.abstainBody ?? message.text}
         />
       ) : (
-        <SafeAbstainMessage title={text.errorTitle} body={text.errorBody} />
+        <SafeAbstainMessage
+          title={message.abstainTitle ?? text.errorTitle}
+          body={message.abstainBody ?? text.errorBody}
+        />
       )}
+      {displayableError && message.retryable && onRetry ? (
+        <button className={styles.retryButton} type="button" onClick={() => onRetry(message.id)}>
+          {text.retry}
+        </button>
+      ) : null}
       {visibleCitations.map((citation, index) => <EvidenceCard key={`${citation.citationId}-${index}`} cardId={`${message.id}-${index}`} evidence={citation} language={language} />)}
       <time className={styles.time} dateTime={message.createdAt}>
         {time}

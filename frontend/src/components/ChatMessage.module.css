@@ -61,6 +61,22 @@
   color: var(--text);
 }
 
+.retryButton {
+  border: 1px solid var(--purple);
+  border-radius: 999px;
+  padding: 7px 12px;
+  background: var(--white);
+  color: var(--purple);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.retryButton:hover {
+  background: var(--lavender);
+}
+
 .time {
   color: var(--purple);
   font-size: 12px;

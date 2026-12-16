@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { requestAnswer } from "../services/chatApi";
+import { ApiConfigurationError, ChatApiError, isUuid, requestAnswer } from "../services/chatApi";
 import { copy } from "../content/copy";
-import type { AssistantReply, CategoryId, Conversation, Language, Message } from "../types/chat";
+import type { AssistantReply, CategoryId, ChatErrorCode, ChatRequest, Conversation, Language, Message } from "../types/chat";
 
 const CONVERSATIONS_KEY = "dhara.conversations.v1";
 const LANGUAGE_KEY = "dhara.language.v1";
@@ -10,14 +10,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function readLanguage(): Language {
+export function readLanguage(storage: Pick<Storage, "getItem"> = sessionStorage): Language {
   try {
-    const stored = sessionStorage.getItem(LANGUAGE_KEY);
+    const stored = storage.getItem(LANGUAGE_KEY);
     if (stored === "hi" || stored === "en") return stored;
   } catch {
     /* session storage can be blocked */
   }
   return "en";
+}
+
+export function persistLanguage(language: Language, storage: Pick<Storage, "setItem"> = sessionStorage): void {
+  try {
+    storage.setItem(LANGUAGE_KEY, language);
+  } catch {
+    /* session storage can be blocked */
+  }
 }
 
 export function sanitizeMessage(value: unknown, language: Language = readLanguage()): Message | null {
@@ -64,7 +72,17 @@ export function readConversations(
       const category = ["all", "accounts", "loans", "cards", "digital", "wealth", "help", "insights"].includes(String(item.category))
         ? (item.category as CategoryId)
         : "all";
-      return [{ id: item.id, title: item.title, updatedAt: item.updatedAt, messages, category }];
+      const backendConversationId = isUuid(item.backendConversationId)
+        ? item.backendConversationId
+        : undefined;
+      return [{
+        id: item.id,
+        title: item.title,
+        updatedAt: item.updatedAt,
+        messages,
+        category,
+        ...(backendConversationId ? { backendConversationId } : {}),
+      }];
     });
   } catch {
     return [];
@@ -81,21 +99,67 @@ function createId(): string {
   return crypto.randomUUID();
 }
 
+export function createTurnRequest(
+  message: string,
+  clientMessageId: string,
+  conversation: Conversation | undefined,
+  language: Language,
+  category: CategoryId,
+): ChatRequest {
+  return {
+    message,
+    conversationId: conversation?.backendConversationId ?? null,
+    clientMessageId,
+    requestedLanguage: language === "hi" ? "hindi" : "english",
+    category,
+  };
+}
+
+function errorCopy(code: ChatErrorCode, language: Language): string {
+  const text = copy[language];
+  const messages: Record<ChatErrorCode, string> = {
+    conversation_unavailable: text.errorConversationUnavailable,
+    conversation_not_found: text.errorConversationNotFound,
+    conflict: text.errorConflict,
+    validation: text.errorValidation,
+    verification: text.errorVerification,
+    service_unavailable: text.errorServiceUnavailable,
+    timeout: text.errorTimeout,
+    network: text.errorNetwork,
+    unexpected: text.errorUnexpected,
+    invalid_response: text.errorUnexpected,
+    configuration: text.errorUnexpected,
+  };
+  return messages[code];
+}
+
+function errorDetails(error: unknown, request: ChatRequest, language: Language) {
+  const code: ChatErrorCode = error instanceof ApiConfigurationError
+    ? "configuration"
+    : error instanceof ChatApiError
+      ? error.code
+      : "network";
+  const retryable = request.conversationId !== null &&
+    error instanceof ChatApiError &&
+    error.retryable;
+  const body = request.conversationId === null
+    ? `${errorCopy(code, language)} ${copy[language].errorFirstTurn}`
+    : errorCopy(code, language);
+  return { code, retryable, body };
+}
+
 export function useChat() {
-  const [language, setLanguageState] = useState<Language>(readLanguage);
+  const [language, setLanguageState] = useState<Language>(() => readLanguage());
   const [conversations, setConversations] = useState<Conversation[]>(readConversations);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [category, setCategoryState] = useState<CategoryId>("all");
   const sendingRef = useRef(false);
+  const retryRequestsRef = useRef(new Map<string, { request: ChatRequest; userMessageId: string }>());
 
   useEffect(() => {
     document.documentElement.lang = language === "hi" ? "hi" : "en";
-    try {
-      sessionStorage.setItem(LANGUAGE_KEY, language);
-    } catch {
-      /* ignore quota or privacy errors */
-    }
+    persistLanguage(language);
   }, [language]);
 
   useEffect(() => {
@@ -128,6 +192,69 @@ export function useChat() {
     setCategoryState(selected?.category ?? "all");
   }, [conversations]);
 
+  const executeRequest = useCallback(
+    async (request: ChatRequest, targetId: string, userMessageId: string, existingReplyId?: string) => {
+      const replyId = existingReplyId ?? createId();
+      setPendingId(targetId);
+      let reply: AssistantReply;
+      let failure: ReturnType<typeof errorDetails> | undefined;
+      try {
+        reply = await requestAnswer(request);
+      } catch (error) {
+        failure = errorDetails(error, request, language);
+        reply = {
+          text: "",
+          demo: false,
+          state: "error",
+          verification: "verification_failed",
+          abstainTitle: copy[language].errorTitle,
+          abstainBody: failure.body,
+          citations: [],
+        };
+      }
+
+      const assistantMessage: Message = {
+        id: replyId,
+        role: "assistant",
+        text: reply.text,
+        createdAt: new Date().toISOString(),
+        demo: reply.demo,
+        state: reply.state,
+        verification: reply.verification,
+        abstainTitle: reply.abstainTitle ?? (failure ? copy[language].errorTitle : undefined),
+        abstainBody: reply.abstainBody ?? (failure ? failure.body : undefined),
+        citations: reply.citations,
+        errorCode: failure?.code,
+        retryable: failure?.retryable,
+      };
+
+      setConversations((current) =>
+        current.map((conversation) => {
+          if (conversation.id !== targetId) return conversation;
+          const existingIndex = conversation.messages.findIndex((message) => message.id === replyId);
+          const messages = [...conversation.messages];
+          if (existingIndex >= 0) messages[existingIndex] = assistantMessage;
+          else messages.push(assistantMessage);
+          return {
+            ...conversation,
+            updatedAt: assistantMessage.createdAt,
+            backendConversationId: reply.conversationId ?? conversation.backendConversationId,
+            messages,
+          };
+        }),
+      );
+
+      if (failure?.retryable) {
+        retryRequestsRef.current.set(replyId, { request, userMessageId });
+      } else {
+        retryRequestsRef.current.delete(replyId);
+      }
+      sendingRef.current = false;
+      setPendingId(null);
+    },
+    [language],
+  );
+
   const sendMessage = useCallback(
     async (raw: string, selectedCategory: CategoryId = category) => {
       const text = raw.trim();
@@ -142,6 +269,33 @@ export function useChat() {
         createdAt: now,
       };
       const targetId = activeId ?? createId();
+      const existingConversation = activeId === null
+        ? undefined
+        : conversations.find((conversation) => conversation.id === activeId);
+
+      if (activeId !== null && !existingConversation?.backendConversationId) {
+        const assistantMessage: Message = {
+          id: createId(),
+          role: "assistant",
+          text: "",
+          createdAt: new Date().toISOString(),
+          state: "error",
+          verification: "verification_failed",
+          abstainTitle: copy[language].errorTitle,
+          abstainBody: copy[language].errorConversationUnavailable,
+          citations: [],
+          errorCode: "conversation_unavailable",
+        };
+        setConversations((current) =>
+          current.map((conversation) =>
+            conversation.id === targetId
+              ? { ...conversation, messages: [...conversation.messages, userMessage, assistantMessage] }
+              : conversation,
+          ),
+        );
+        sendingRef.current = false;
+        return;
+      }
 
       setConversations((current) => {
         if (current.some((conversation) => conversation.id === targetId)) {
@@ -168,55 +322,24 @@ export function useChat() {
         ];
       });
       setActiveId(targetId);
-      setPendingId(targetId);
-
-      let reply: AssistantReply;
-      try {
-        reply = await requestAnswer({
-          message: text,
-          conversationId: targetId,
-          category: selectedCategory,
-        });
-      } catch {
-        reply = {
-          text: "",
-          demo: false,
-          state: "error",
-          verification: "verification_failed",
-          abstainTitle: copy[language].errorTitle,
-          abstainBody: copy[language].errorBody,
-          citations: [],
-        };
-      }
-
-      const assistantMessage: Message = {
-        id: createId(),
-        role: "assistant",
-        text: reply.text,
-        createdAt: new Date().toISOString(),
-        demo: reply.demo,
-        state: reply.state,
-        verification: reply.verification,
-        abstainTitle: reply.abstainTitle,
-        abstainBody: reply.abstainBody,
-        citations: reply.citations,
-      };
-
-      setConversations((current) =>
-        current.map((conversation) =>
-          conversation.id === targetId
-            ? {
-                ...conversation,
-                updatedAt: assistantMessage.createdAt,
-                messages: [...conversation.messages, assistantMessage],
-              }
-            : conversation,
-        ),
-      );
-      sendingRef.current = false;
-      setPendingId(null);
+      const request = createTurnRequest(text, userMessage.id, existingConversation, language, selectedCategory);
+      await executeRequest(request, targetId, userMessage.id);
     },
-    [activeId, category, language],
+    [activeId, category, conversations, executeRequest, language],
+  );
+
+  const retryMessage = useCallback(
+    async (assistantMessageId: string) => {
+      const retry = retryRequestsRef.current.get(assistantMessageId);
+      if (!retry || sendingRef.current) return;
+      const conversation = conversations.find((item) =>
+        item.messages.some((message) => message.id === assistantMessageId),
+      );
+      if (!conversation) return;
+      sendingRef.current = true;
+      await executeRequest(retry.request, conversation.id, retry.userMessageId, assistantMessageId);
+    },
+    [conversations, executeRequest],
   );
 
   const active = conversations.find((conversation) => conversation.id === activeId) ?? null;
@@ -232,6 +355,7 @@ export function useChat() {
     sending: pendingId !== null && pendingId === activeId,
     busy: pendingId !== null,
     sendMessage,
+    retryMessage,
     startNewConversation,
     selectConversation,
   };

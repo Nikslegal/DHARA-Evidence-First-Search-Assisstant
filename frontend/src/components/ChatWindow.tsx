@@ -15,9 +15,10 @@ interface ChatWindowProps {
   category: CategoryId;
   onCategoryChange: (category: CategoryId) => void;
   onSuggest: (question: string, category: CategoryId) => void;
+  onRetry: (messageId: string) => void;
 }
 
-export function ChatWindow({ language, messages, sending, category, onCategoryChange, onSuggest }: ChatWindowProps) {
+export function ChatWindow({ language, messages, sending, category, onCategoryChange, onSuggest, onRetry }: ChatWindowProps) {
   const text = copy[language];
   const scrollerRef = useRef<HTMLDivElement>(null);
   const isWelcome = messages.length === 0;
@@ -104,7 +105,7 @@ export function ChatWindow({ language, messages, sending, category, onCategoryCh
               </select>
             </label>
             {messages.map((message) => (
-              <ChatMessage key={message.id} message={message} language={language} />
+              <ChatMessage key={message.id} message={message} language={language} onRetry={onRetry} />
             ))}
             {sending ? (
               <div className={styles.typing}>

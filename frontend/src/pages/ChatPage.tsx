@@ -19,7 +19,7 @@ function readTheme(): ThemeMode {
 export function ChatPage() {
   const {
     language, setLanguage, conversations, activeId, activeMessages, category, setCategory,
-    sending, sendMessage, startNewConversation, selectConversation,
+    sending, sendMessage, retryMessage, startNewConversation, selectConversation,
   } = useChat();
   const text = copy[language];
   const [focusSignal, setFocusSignal] = useState(0);
@@ -73,6 +73,7 @@ export function ChatPage() {
             category={category}
             onCategoryChange={setCategory}
             onSuggest={handleFaq}
+            onRetry={(messageId) => { void retryMessage(messageId); }}
           />
           <ChatInput
             language={language}

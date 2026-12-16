@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { mapChatResponse, requestedLanguage } from "./chatApi";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChatApiError, mapChatResponse, requestAnswer, requestedLanguage } from "./chatApi";
+
+const serverConversationId = "8f9b9d1c-ecb3-4f4c-9a20-9b34d33e8a01";
+const clientMessageId = "a39b89ce-48a5-4db4-b0cc-a615e36d5c71";
 
 const citation = {
   citation_id: "cite-1",
@@ -11,6 +14,7 @@ const citation = {
 
 function answered(status: "verified" | "partial", answerText: string, citations: unknown = [citation]) {
   return {
+    conversation_id: serverConversationId,
     verification: {
       status,
       answer: { status: "answered", answer: answerText, citations },
@@ -19,6 +23,27 @@ function answered(status: "verified" | "partial", answerText: string, citations:
     },
   };
 }
+
+function apiResponse(payload: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  } as Response;
+}
+
+const newConversationRequest = {
+  message: "What is the account fee?",
+  conversationId: null,
+  clientMessageId,
+  requestedLanguage: "english",
+  category: "accounts",
+} as const;
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe("mapChatResponse", () => {
   it("accepts a verified answer only with valid backend citations", () => {
@@ -57,6 +82,7 @@ describe("mapChatResponse", () => {
 
   it("uses the backend resolved query language for abstention, independently of UI language", () => {
     const reply = mapChatResponse({
+      conversation_id: serverConversationId,
       verification: {
         status: "abstained",
         answer: { status: "abstained", answer: "", response_language: "hindi", abstention_reason: "no_supported_claims" },
@@ -70,5 +96,75 @@ describe("mapChatResponse", () => {
     expect(requestedLanguage("नमस्ते, खाता कैसे खोलूँ?")).toBe("hindi");
     expect(requestedLanguage("mujhe savings account ke baare mein batao")).toBe("hinglish");
     expect(requestedLanguage("kal interest update")).toBe("auto");
+  });
+});
+
+describe("requestAnswer", () => {
+  it("sends a client message UUID and selected language, omitting a conversation ID for a new chat", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://api.example.test");
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(apiResponse(answered("verified", "Verified answer")));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const reply = await requestAnswer(newConversationRequest);
+    const options = fetchMock.mock.calls[0][1];
+    const body = JSON.parse(String(options?.body)) as Record<string, unknown>;
+
+    expect(fetchMock.mock.calls[0][0]).toBe("https://api.example.test/api/v1/chat");
+    expect(body).toMatchObject({
+      query: newConversationRequest.message,
+      requested_language: "english",
+      max_output_tokens: 512,
+      client_message_id: clientMessageId,
+    });
+    expect(body).not.toHaveProperty("conversation_id");
+    expect(reply.conversationId).toBe(serverConversationId);
+  });
+
+  it("sends a follow-up conversation ID and rejects a different returned ID", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://api.example.test");
+    const followUp = { ...newConversationRequest, conversationId: serverConversationId };
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(apiResponse(answered("verified", "Follow-up")));
+    vi.stubGlobal("fetch", fetchMock);
+    await requestAnswer(followUp);
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as Record<string, unknown>;
+    expect(body.conversation_id).toBe(serverConversationId);
+
+    fetchMock.mockResolvedValueOnce(apiResponse({
+      ...answered("verified", "Wrong conversation"),
+      conversation_id: "1d99b83c-379f-4241-9847-20f9d1d1d12f",
+    }));
+    await expect(requestAnswer(followUp)).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it.each([
+    [404, "conversation_not_found"],
+    [409, "conflict"],
+    [422, "validation"],
+    [502, "verification"],
+    [503, "service_unavailable"],
+  ] as const)("maps HTTP %i to a safe recovery code", async (status, code) => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://api.example.test");
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(apiResponse({}, status)));
+
+    await expect(requestAnswer({ ...newConversationRequest, conversationId: serverConversationId }))
+      .rejects.toMatchObject({ code, status });
+  });
+
+  it("classifies request timeouts and retains the same client ID for a retry", async () => {
+    vi.stubEnv("VITE_API_BASE_URL", "https://api.example.test");
+    const timeout = Object.assign(new Error("timed out"), { name: "TimeoutError" });
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(timeout)
+      .mockResolvedValueOnce(apiResponse(answered("verified", "Recovered")));
+    vi.stubGlobal("fetch", fetchMock);
+    const followUp = { ...newConversationRequest, conversationId: serverConversationId };
+
+    await expect(requestAnswer(followUp)).rejects.toBeInstanceOf(ChatApiError);
+    await expect(requestAnswer(followUp)).resolves.toMatchObject({ conversationId: serverConversationId });
+
+    const firstBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as Record<string, unknown>;
+    const secondBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as Record<string, unknown>;
+    expect(firstBody.client_message_id).toBe(clientMessageId);
+    expect(secondBody.client_message_id).toBe(clientMessageId);
   });
 });

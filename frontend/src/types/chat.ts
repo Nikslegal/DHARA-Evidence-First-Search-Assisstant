@@ -1,5 +1,18 @@
 export type Language = "en" | "hi";
+export type RequestedLanguage = "auto" | "english" | "hindi" | "hinglish";
 export type CategoryId = "all" | "accounts" | "loans" | "cards" | "digital" | "wealth" | "help" | "insights";
+export type ChatErrorCode =
+  | "conversation_unavailable"
+  | "conversation_not_found"
+  | "conflict"
+  | "validation"
+  | "verification"
+  | "service_unavailable"
+  | "timeout"
+  | "network"
+  | "unexpected"
+  | "invalid_response"
+  | "configuration";
 
 /** A retrieved citation. Retrieval alone does not establish that a claim is verified. */
 export interface Citation {
@@ -33,6 +46,8 @@ export interface Message {
   abstainTitle?: string;
   abstainBody?: string;
   citations?: Citation[];
+  errorCode?: ChatErrorCode;
+  retryable?: boolean;
   /** Transitional sample data; never represents claim verification. */
   evidence?: Evidence | null;
 }
@@ -43,11 +58,14 @@ export interface Conversation {
   updatedAt: string;
   messages: Message[];
   category?: CategoryId;
+  backendConversationId?: string;
 }
 
 export interface ChatRequest {
   message: string;
-  conversationId: string;
+  conversationId: string | null;
+  clientMessageId: string;
+  requestedLanguage: RequestedLanguage;
   category: CategoryId;
 }
 
@@ -67,4 +85,5 @@ export interface AssistantReply {
   abstainBody?: string;
   citations: Citation[];
   evidence?: Evidence | null;
+  conversationId?: string;
 }

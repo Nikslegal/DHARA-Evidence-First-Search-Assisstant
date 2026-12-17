@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "node --test src/services/speechRecognition.test.mjs src/services/answerLanguage.test.mjs src/utils/hashNavigation.test.mjs src/admin/adminPresentation.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

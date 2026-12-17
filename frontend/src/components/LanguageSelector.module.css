@@ -1,0 +1,26 @@
+.group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: var(--lavender);
+}
+
+.option {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  color: var(--plum);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.option[aria-checked="true"] {
+  background: var(--plum);
+  color: var(--white);
+}
+
+.option[aria-checked="false"]:hover {
+  background: var(--white);
+}

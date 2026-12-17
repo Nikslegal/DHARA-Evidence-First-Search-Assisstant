@@ -1,0 +1,168 @@
+.composer {
+  flex: none;
+  border-top: 1px solid var(--line);
+  background: var(--white);
+  padding: 12px 20px calc(14px + env(safe-area-inset-bottom));
+}
+
+.inner {
+  width: min(760px, 100%);
+  margin: 0 auto;
+}
+
+.row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.field {
+  flex: 1;
+  min-width: 0;
+  border-radius: 16px;
+  background: var(--lavender);
+}
+
+.field:focus-within {
+  outline: 2px solid var(--plum);
+  outline-offset: 2px;
+}
+
+.input {
+  display: block;
+  width: 100%;
+  min-height: 48px;
+  max-height: 140px;
+  padding: 12px 14px;
+  border: 0;
+  resize: none;
+  overflow: auto;
+  background: transparent;
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.input::placeholder {
+  color: var(--purple);
+  opacity: 0.72;
+}
+
+.input:focus {
+  outline: none;
+}
+
+.mic,
+.voiceCancel,
+.send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  min-height: 48px;
+  border-radius: 14px;
+}
+
+.mic {
+  width: 48px;
+  color: var(--plum);
+  background: var(--lavender);
+}
+
+.mic[aria-pressed="true"] {
+  background: var(--white);
+  outline: 2px solid var(--orange);
+  outline-offset: -2px;
+}
+
+.voiceCancel {
+  min-height: 36px;
+  margin-top: 8px;
+  padding: 0 12px;
+  border-radius: 12px;
+  color: var(--plum);
+  background: var(--lavender);
+}
+
+.preferences {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 10px;
+  color: var(--purple);
+  font-size: 12px;
+}
+
+.preferences select {
+  min-height: 34px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--white);
+  color: var(--plum);
+  font: inherit;
+}
+
+.send {
+  padding: 0 14px;
+  background: var(--orange);
+  color: var(--plum);
+  font-weight: 700;
+}
+
+.send:hover:not(:disabled),
+.mic:hover:not(:disabled) {
+  background: var(--plum);
+  color: var(--white);
+}
+
+.send:disabled {
+  opacity: 0.45;
+}
+
+.icon {
+  width: 18px;
+  height: 18px;
+}
+
+.hint,
+.status {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.hint {
+  color: var(--purple);
+}
+
+.status {
+  color: var(--plum);
+  font-weight: 700;
+}
+
+@media (max-width: 720px) {
+  .composer {
+    padding-right: 12px;
+    padding-left: 12px;
+  }
+
+  .sendLabel {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .send {
+    width: 48px;
+    padding: 0;
+  }
+}

@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import Engine
 
 from app.api.routes import router
+from app.api.admin_routes import router as admin_router
 from app.core.config import Settings, get_settings
 from app.database.runtime import DatabaseRuntime
 from app.database.session import (
@@ -19,6 +20,7 @@ from app.database.session import (
     verify_database_connection,
 )
 from app.services.chat import ChatService
+from app.services.admin_refresh import AdminRefreshManager
 
 
 async def _close_service(service: object) -> None:
@@ -66,6 +68,9 @@ def create_app(
                 _app.state.database_engine = database_engine
                 _app.state.session_factory = database_runtime.session_factory
             _app.state.database_runtime = database_runtime
+            _app.state.admin_settings = configured
+            _app.state.admin_bearer_token = configured.admin_bearer_token
+            _app.state.admin_refresh = AdminRefreshManager(configured, database_runtime)
             active_service = (
                 service if service is not None else ChatService(database=database_runtime)
             )
@@ -97,13 +102,17 @@ def create_app(
     application.state.database_engine = None
     application.state.session_factory = None
     application.state.database_runtime = None
+    application.state.admin_settings = configured
+    application.state.admin_bearer_token = configured.admin_bearer_token
+    application.state.admin_refresh = AdminRefreshManager(configured, None)
     application.include_router(router)
+    application.include_router(admin_router)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(configured.api_cors_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Accept", "Authorization", "Content-Type"],
     )
     return application
 

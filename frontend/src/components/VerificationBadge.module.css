@@ -1,0 +1,28 @@
+.badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+}
+
+.verified {
+  background: var(--orange);
+  color: var(--plum);
+}
+
+.partial {
+  background: #fff0dc;
+  color: var(--plum);
+  border: 1px solid var(--orange);
+}
+
+.neutral {
+  background: var(--white);
+  color: var(--purple);
+  border: 1px solid var(--line);
+}

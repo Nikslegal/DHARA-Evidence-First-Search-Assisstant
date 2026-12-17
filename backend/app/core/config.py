@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     llm_ollama_model: str = "qwen3.5:4b-q4_K_M"
     llm_ollama_timeout_seconds: float = 120.0
 
+    admin_bearer_token: str | None = None
+    refresh_interval_hours: float = 24.0
+    refresh_publish_enabled: bool = False
+    refresh_max_retries: int = 2
+
     @field_validator("api_cors_origins")
     @classmethod
     def validate_api_cors_origins(cls, origins: tuple[str, ...]) -> tuple[str, ...]:

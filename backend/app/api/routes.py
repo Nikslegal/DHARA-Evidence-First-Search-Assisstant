@@ -2,7 +2,8 @@
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.api.dependencies import get_chat_service
+from app.api.dependencies import get_chat_service, limit_chat_requests
+from fastapi import Depends
 from app.database.runtime import DatabaseUnavailableError
 from app.generation import AnswerGenerationError
 from app.retrieval.hybrid_engine import HybridRetrievalError
@@ -84,6 +85,7 @@ async def health() -> HealthResponse:
 async def chat(
     request: AnswerRequest,
     service: ChatService = Depends(get_chat_service),
+    _limit=Depends(limit_chat_requests),
 ) -> ChatResponse:
     """Run the evidence-first pipeline and return only its verified result."""
     try:

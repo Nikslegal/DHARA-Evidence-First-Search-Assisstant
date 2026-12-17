@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
 
@@ -288,6 +288,7 @@ def fetch_robots_txt(
     user_agent: str,
     timeout: float = 20.0,
     client: httpx.Client | None = None,
+    allowed_hosts: set[str] | None = None,
 ) -> RobotsDocument:
     """Fetch and parse a robots.txt resource using httpx."""
     headers = {
@@ -297,23 +298,58 @@ def fetch_robots_txt(
     owns_client = client is None
     active_client = client or httpx.Client(
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
         headers=headers,
     )
     try:
-        response = active_client.get(robots_url, headers=headers)
+        initial_host = (urlsplit(robots_url).hostname or "").lower()
+        effective_hosts = allowed_hosts or ({initial_host} if initial_host else set())
+        current_url = robots_url
+        redirect_hops = 0
+        while True:
+            response = active_client.get(
+                current_url,
+                headers=headers,
+                follow_redirects=False,
+            )
+            if response.is_redirect and "location" in response.headers:
+                redirect_hops += 1
+                if redirect_hops > 5:
+                    return RobotsDocument(
+                        source_url=robots_url,
+                        final_url=current_url,
+                        status_code=response.status_code,
+                        content_type=response.headers.get("content-type"),
+                        raw_text="",
+                        error="too_many_redirects",
+                    )
+                next_url = urljoin(current_url, response.headers["location"])
+                parts = urlsplit(next_url)
+                next_host = (parts.hostname or "").lower()
+                if parts.scheme.lower() != "https" or next_host not in effective_hosts:
+                    return RobotsDocument(
+                        source_url=robots_url,
+                        final_url=next_url,
+                        status_code=response.status_code,
+                        content_type=response.headers.get("content-type"),
+                        raw_text="",
+                        error="redirect_blocked",
+                    )
+                current_url = next_url
+                continue
+            break
         content_type = response.headers.get("content-type")
         if 200 <= response.status_code < 300:
             return parse_robots_txt(
                 response.text,
                 source_url=robots_url,
-                final_url=str(response.url),
+                final_url=current_url,
                 status_code=response.status_code,
                 content_type=content_type,
             )
         return RobotsDocument(
             source_url=robots_url,
-            final_url=str(response.url),
+            final_url=current_url,
             status_code=response.status_code,
             content_type=content_type,
             raw_text="",

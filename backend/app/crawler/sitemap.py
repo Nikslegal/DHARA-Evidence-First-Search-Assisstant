@@ -477,7 +477,7 @@ def discover_sitemaps(
     owns_client = client is None
     active_client = client or httpx.Client(
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
         headers=headers,
     )
 
@@ -487,6 +487,7 @@ def discover_sitemaps(
             user_agent=user_agent,
             timeout=timeout,
             client=active_client,
+            allowed_hosts=effective_allowed_hosts,
         )
         seed_sitemaps = list(robots_doc.sitemaps)
 
@@ -533,8 +534,43 @@ def discover_sitemaps(
                 time.sleep(request_delay_seconds)
 
             try:
-                response = active_client.get(sitemap_url, headers=headers)
-                final_url = str(response.url)
+                current_url = sitemap_url
+                redirect_hops = 0
+                while True:
+                    response = active_client.get(
+                        current_url,
+                        headers=headers,
+                        follow_redirects=False,
+                    )
+                    if response.is_redirect and "location" in response.headers:
+                        redirect_hops += 1
+                        if redirect_hops > 5:
+                            skipped_sitemaps.append(
+                                {"url": sitemap_url, "reason": "too_many_redirects"}
+                            )
+                            response = None
+                            break
+                        next_url = normalize_url(
+                            urljoin(current_url, response.headers["location"])
+                        )
+                        parts = urlsplit(next_url)
+                        next_host = (parts.hostname or "").lower()
+                        if parts.scheme.lower() != "https" or next_host not in effective_allowed_hosts:
+                            skipped_sitemaps.append(
+                                {
+                                    "url": sitemap_url,
+                                    "final_url": next_url,
+                                    "reason": "redirect_blocked",
+                                }
+                            )
+                            response = None
+                            break
+                        current_url = next_url
+                        continue
+                    break
+                if response is None:
+                    continue
+                final_url = current_url
                 final_norm = normalize_url(final_url)
                 if final_norm != norm_sitemap:
                     if final_norm in visited_sitemap_urls:

@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     refresh_interval_hours: float = 24.0
     refresh_publish_enabled: bool = False
     refresh_max_retries: int = 2
+    chat_rate_limit_per_minute: int = 30
 
     @field_validator("api_cors_origins")
     @classmethod
@@ -97,6 +98,11 @@ class Settings(BaseSettings):
                 raise ValueError("DATABASE_URL is required in production")
             if self.database_url.lower().startswith("sqlite"):
                 raise ValueError("SQLite DATABASE_URL is not supported in production")
+            if any(
+                urlsplit(origin).scheme.lower() != "https"
+                for origin in self.api_cors_origins
+            ):
+                raise ValueError("HTTPS API_CORS_ORIGINS are required in production")
         return self
 
 

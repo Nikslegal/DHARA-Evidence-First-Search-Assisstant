@@ -246,8 +246,11 @@ async def start_refresh(payload: RefreshRequest, request: Request) -> RefreshJob
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="The refresh request was invalid.",
         ) from None
-    except Exception:
-        logger.exception("Could not start an admin refresh job")
+    except Exception as exc:
+        logger.error(
+            "Could not start an admin refresh job (exception_type=%s)",
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="The refresh job could not be started.",

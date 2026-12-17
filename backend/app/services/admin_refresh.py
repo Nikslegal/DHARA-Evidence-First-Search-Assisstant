@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Lock, Thread
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.core.config import Settings
 from app.database.runtime import DatabaseRuntime
@@ -118,7 +118,22 @@ class AdminRefreshManager:
     def _run(self, job_id: str, mode: str, publish: bool) -> None:
         db_path = Path(self.settings.crawler_sqlite_path)
         inventory = Path(self.settings.crawler_inventory_csv_path)
+        advisory_connection = None
         try:
+            if (
+                self.database is not None
+                and self.database.dialect == "postgresql"
+                and getattr(self.database, "engine", None) is not None
+            ):
+                advisory_connection = self.database.engine.connect()
+                acquired = advisory_connection.execute(
+                    text("SELECT pg_try_advisory_lock(hashtext(:key))"),
+                    {"key": "dhara-admin-refresh"},
+                ).scalar()
+                if acquired is not True:
+                    raise DuplicateRefreshJobError(
+                        "Another backend process holds the refresh lock."
+                    )
             self._update_job(job_id, status="running", progress=5)
             crawl = self._stage(job_id, "crawl")
             self._update_stage(job_id, "crawl", status="running", started_at=_utcnow())
@@ -205,8 +220,7 @@ class AdminRefreshManager:
             )
             final_status = "completed_with_warnings" if crawl_summary.status == "completed_with_warnings" or validate_status == "completed_with_warnings" else "completed"
             self._update_job(job_id, status=final_status, progress=100, completed_at=_utcnow())
-        except Exception:
-            logger.exception("Admin refresh job %s failed", job_id)
+        except Exception as exc:
             safe_reason = "Refresh stage failed."
             active_stage = next(
                 (
@@ -215,6 +229,13 @@ class AdminRefreshManager:
                     if stage["status"] == "running"
                 ),
                 None,
+            )
+            logger.error(
+                "Admin refresh job %s failed during stage %s "
+                "(exception_type=%s)",
+                job_id,
+                active_stage["name"] if active_stage else "unknown",
+                type(exc).__name__,
             )
             if active_stage:
                 active_stage["status"] = "failed"
@@ -228,6 +249,14 @@ class AdminRefreshManager:
                 failure_reason=safe_reason,
             )
         finally:
+            if advisory_connection is not None:
+                try:
+                    advisory_connection.execute(
+                        text("SELECT pg_advisory_unlock(hashtext(:key))"),
+                        {"key": "dhara-admin-refresh"},
+                    )
+                finally:
+                    advisory_connection.close()
             with self._lock:
                 self._active_job_id = None
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+import ipaddress
 import time
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
@@ -98,6 +99,51 @@ def _check_url_permitted(
     return True, "permitted"
 
 
+def _validate_redirect_target(current_url: str, location: str) -> tuple[str | None, str]:
+    """Resolve and syntactically validate a redirect before scope or network checks."""
+    try:
+        if not location or any(
+            ord(character) <= 0x20 or ord(character) == 0x7F
+            for character in location
+        ) or "\\" in location:
+            return None, "invalid_redirect_url"
+
+        location_parts = urlsplit(location)
+        if location_parts.scheme and location_parts.scheme.lower() not in {"http", "https"}:
+            return None, "invalid_scheme"
+        if location_parts.scheme and not location_parts.netloc:
+            return None, "invalid_redirect_url"
+        if location.startswith("//") and not location_parts.netloc:
+            return None, "invalid_redirect_url"
+        if location_parts.netloc:
+            location_parts.port
+
+        target_url = urljoin(current_url, location)
+        parts = urlsplit(target_url)
+        scheme = parts.scheme.lower()
+        hostname = parts.hostname
+        if scheme not in {"http", "https"}:
+            return None, "invalid_scheme"
+        if not parts.netloc or not hostname or parts.username is not None or parts.password is not None:
+            return None, "invalid_redirect_url"
+        parts.port
+
+        normalized_host = hostname.rstrip(".").encode("idna").decode("ascii").lower()
+        if normalized_host == "localhost" or normalized_host.endswith(".localhost"):
+            return None, "non_public_host"
+        try:
+            address = ipaddress.ip_address(normalized_host)
+        except ValueError:
+            pass
+        else:
+            if not address.is_global:
+                return None, "non_public_ip_address"
+
+        return normalize_url(target_url), "permitted"
+    except (UnicodeError, ValueError):
+        return None, "invalid_redirect_url"
+
+
 def fetch_url(
     url: str,
     *,
@@ -173,13 +219,29 @@ def fetch_url(
                             fetched_at=datetime.now(timezone.utc),
                         )
 
-                    next_url = normalize_url(urljoin(current_url, response.headers["location"]))
-                    next_ok, next_reason = _check_url_permitted(
-                        next_url,
-                        allowed_hosts=allowed_hosts,
-                        robots_doc=robots_doc,
-                        user_agent=user_agent,
+                    next_url, next_reason = _validate_redirect_target(
+                        current_url,
+                        response.headers["location"],
                     )
+                    if next_url is None:
+                        return FetchResult(
+                            requested_url=norm_requested,
+                            final_url=current_url,
+                            outcome="skipped",
+                            reason=f"redirect_blocked:{next_reason}",
+                            http_status=response.status_code,
+                            retry_count=retries_used,
+                            fetched_at=datetime.now(timezone.utc),
+                        )
+                    try:
+                        next_ok, next_reason = _check_url_permitted(
+                            next_url,
+                            allowed_hosts=allowed_hosts,
+                            robots_doc=robots_doc,
+                            user_agent=user_agent,
+                        )
+                    except (UnicodeError, ValueError):
+                        next_ok, next_reason = False, "invalid_redirect_url"
                     if not next_ok:
                         return FetchResult(
                             requested_url=norm_requested,
@@ -288,7 +350,27 @@ def fetch_url(
                 fetched_at=fetched_at,
             )
 
+        except httpx.InvalidURL:
+            return FetchResult(
+                requested_url=norm_requested,
+                final_url=current_url,
+                outcome="failed",
+                reason="invalid_redirect_url",
+                retry_count=retries_used,
+                fetched_at=datetime.now(timezone.utc),
+            )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
+            if isinstance(exc, httpx.RemoteProtocolError) and str(exc).startswith(
+                "Invalid URL in location header:"
+            ):
+                return FetchResult(
+                    requested_url=norm_requested,
+                    final_url=current_url,
+                    outcome="failed",
+                    reason="invalid_redirect_url",
+                    retry_count=retries_used,
+                    fetched_at=datetime.now(timezone.utc),
+                )
             if attempt < max_retries:
                 wait_seconds = min(backoff_base_seconds * (2**attempt), max_retry_after_seconds)
                 attempt += 1

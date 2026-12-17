@@ -110,7 +110,7 @@ def sync_inventory_to_db(
                 inserted += 1
                 if status == "skipped":
                     skipped_marked += 1
-            elif not final_eligible and existing.status == "pending":
+            elif not final_eligible and existing.status in {"pending", "success"}:
                 existing.status = "skipped"
                 existing.status_reason = reason
                 skipped_marked += 1

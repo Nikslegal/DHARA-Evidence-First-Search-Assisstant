@@ -98,3 +98,13 @@ def test_cors_origins_are_explicit_normalized_and_deduplicated() -> None:
 def test_invalid_or_wildcard_cors_origins_are_rejected(origin: str) -> None:
     with pytest.raises(ValidationError, match="api_cors_origins"):
         Settings(_env_file=None, api_cors_origins=(origin,))
+
+
+def test_production_rejects_http_cors_origin() -> None:
+    with pytest.raises(ValidationError, match="HTTPS"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            database_url="postgresql+psycopg://fixture.invalid/dhara",
+            api_cors_origins=("http://localhost:5173",),
+        )

@@ -15,7 +15,11 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.crawler.robots import evaluate_url_against_robots, parse_robots_txt  # noqa: E402
+from app.crawler.robots import (  # noqa: E402
+    evaluate_url_against_robots,
+    fetch_robots_txt,
+    parse_robots_txt,
+)
 from app.crawler.sitemap import (  # noqa: E402
     classify_url,
     decompress_if_gzip,
@@ -137,6 +141,26 @@ SITEMAP_EXTRA_XML = """<?xml version="1.0" encoding="UTF-8"?>
   </url>
 </urlset>
 """
+
+
+@respx.mock
+def test_robots_redirect_to_unapproved_host_is_blocked() -> None:
+    allowed = "https://www.au.bank.in/robots.txt"
+    blocked = "https://127.0.0.1/private-robots.txt"
+    respx.get(allowed).mock(
+        return_value=httpx.Response(
+            302,
+            headers={"location": blocked},
+            request=httpx.Request("GET", allowed),
+        )
+    )
+    document = fetch_robots_txt(
+        allowed,
+        user_agent="DHARA-test",
+        allowed_hosts={"www.au.bank.in", "au.bank.in"},
+    )
+    assert document.error == "redirect_blocked"
+    assert document.final_url == blocked
 
 
 def test_parse_robots_groups_sitemaps_and_rules() -> None:

@@ -1,4 +1,4 @@
-"""HTTPX adapter for an Ollama instance restricted to local loopback addresses."""
+"""HTTPX adapter for local Ollama on the host or in a Docker Desktop container."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from app.llm.provider import (
 )
 
 
-_ALLOWED_HOSTS = {"localhost", "127.0.0.1"}
+_ALLOWED_HOSTS = {"localhost", "127.0.0.1", "host.docker.internal"}
 
 
 class _OllamaMessage(BaseModel):
@@ -38,6 +38,7 @@ class _OllamaResponse(BaseModel):
     model: StrictStr
     message: _OllamaMessage
     done: StrictBool
+    done_reason: StrictStr | None = None
     prompt_eval_count: StrictInt | None = None
     eval_count: StrictInt | None = None
 
@@ -66,7 +67,8 @@ def _validate_base_url(base_url: str) -> str:
         or (port is not None and not 1 <= port <= 65535)
     ):
         raise LocalEndpointConfigurationError(
-            "Ollama endpoint must be plain HTTP on localhost or 127.0.0.1"
+            "Ollama endpoint must be plain HTTP on localhost, 127.0.0.1, "
+            "or host.docker.internal"
         )
     return f"http://{hostname}" + (f":{port}" if port is not None else "")
 
@@ -143,7 +145,10 @@ class OllamaChatProvider:
             "model": self.model,
             "messages": [message.model_dump() for message in request.messages],
             "stream": False,
-            "format": "json",
+            "format": request.format,
+            # Qwen3.5 can otherwise return its reasoning channel with an empty
+            # message.content, which the strict answer parser correctly rejects.
+            "think": False,
             "options": {
                 "temperature": request.temperature,
                 "top_p": request.top_p,
@@ -194,4 +199,5 @@ class OllamaChatProvider:
             prompt_tokens=parsed.prompt_eval_count,
             completion_tokens=parsed.eval_count,
             done=parsed.done,
+            done_reason=parsed.done_reason,
         )

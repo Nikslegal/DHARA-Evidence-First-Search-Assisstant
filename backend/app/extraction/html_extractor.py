@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
 from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 import trafilatura
 
 from app.crawler.sitemap import normalize_url
@@ -13,6 +14,35 @@ from app.schemas.crawl import ExtractedContent, ExtractedHeading
 
 _STRIP_TAGS = ("script", "style", "noscript", "svg", "template", "iframe")
 _CHROME_TAGS = ("nav", "footer", "aside")
+_MIN_FALLBACK_IMPROVEMENT = 2.0
+_FALLBACK_IMPROVEMENT_RATIO = 1.2
+_CTA_LABELS = {
+    "apply now",
+    "book now",
+    "express interest",
+    "explore all products",
+    "explore more",
+    "get support",
+    "know more",
+    "learn more",
+    "login",
+    "log in",
+    "open account",
+    "open savings account",
+    "read more",
+    "sign in",
+    "view all",
+}
+_CTA_PREFIX_RE = re.compile(
+    r"^\s*(?:explore all products|express interest|open savings account|"
+    r"apply now|book now|explore more|get support|know more|learn more|"
+    r"open account|read more|view all)(?:\b|$)\s*[:–—-]?\s*",
+    re.IGNORECASE,
+)
+_BOILERPLATE_CLASS_RE = re.compile(r"breadcrumb|top[-_ ]?search", re.IGNORECASE)
+_HIDDEN_CLASS_RE = re.compile(
+    r"(?:^|[-_ ])(?:hidden|hide|d-none|invisible)(?:$|[-_ ])", re.IGNORECASE
+)
 
 
 def _extract_canonical_url(soup: BeautifulSoup, final_url: str) -> str | None:
@@ -110,12 +140,193 @@ def _extract_published_at(soup: BeautifulSoup, html_text: str, final_url: str) -
 
 
 def _beautifulsoup_fallback_text(html_text: str) -> str:
-    """Extract cleaned visible text using BeautifulSoup when Trafilatura yields little text."""
+    """Extract primary visible text while excluding duplicated page chrome."""
     soup = BeautifulSoup(html_text, "html.parser")
-    for tag in soup.find_all(_STRIP_TAGS):
-        tag.decompose()
-    for tag in soup.find_all(_CHROME_TAGS):
-        tag.decompose()
+
+    def classes_and_id(tag: Tag) -> str:
+        classes = tag.get("class", [])
+        class_text = " ".join(classes) if isinstance(classes, list) else str(classes)
+        return f"{class_text} {tag.get('id', '')}"
+
+    def is_hidden(tag: Tag) -> bool:
+        if tag.has_attr("hidden") or str(tag.get("aria-hidden", "")).lower() == "true":
+            return True
+        style = str(tag.get("style", "")).replace(" ", "").lower()
+        if any(
+            marker in style
+            for marker in ("display:none", "visibility:hidden", "content-visibility:hidden")
+        ):
+            return True
+        return any(_HIDDEN_CLASS_RE.search(token) for token in classes_and_id(tag).split())
+
+    for tag in reversed(soup.find_all(True)):
+        if tag.name in _STRIP_TAGS or is_hidden(tag):
+            tag.decompose()
+            continue
+        role = tag.get("role", "").lower()
+        label = classes_and_id(tag)
+        if (
+            tag.name in _CHROME_TAGS
+            or (tag.name == "header" and not tag.find_parent(["main", "article"]))
+            or role in {"navigation", "search"}
+            or role == "banner"
+            or _BOILERPLATE_CLASS_RE.search(label)
+        ):
+            tag.decompose()
+
+    # Remove standalone action labels, retaining a meaningful suffix such as a
+    # product name in a link label ("Learn More Car Loan" -> "Car Loan").
+    for tag in reversed(soup.find_all(True)):
+        label = " ".join(tag.get_text(" ", strip=True).split())
+        normalized_label = label.casefold()
+        class_label = classes_and_id(tag).casefold()
+        if not normalized_label:
+            continue
+        is_leaf = tag.find(True) is None
+        is_control = (
+            tag.name in {"a", "button"}
+            or tag.get("role", "").lower() == "button"
+            or re.search(r"\b(?:cta|button|btn)\b", class_label)
+        )
+        if is_leaf and normalized_label in _CTA_LABELS:
+            tag.clear()
+            continue
+        match = _CTA_PREFIX_RE.match(label) if is_control else None
+        if match:
+            remainder = label[match.end() :].strip(" :-–—")
+            if remainder.casefold().startswith("about "):
+                remainder = remainder[6:].strip()
+            tag.clear()
+            if remainder:
+                tag.append(remainder)
+
+    # Responsive menu wrappers are sometimes visually hidden only by CSS.
+    for tag in reversed(soup.find_all(True)):
+        label = classes_and_id(tag).casefold()
+        if not re.search(r"\b(?:desktop|mobile)\b", label):
+            continue
+        links = tag.find_all("a")
+        text = " ".join(tag.stripped_strings)
+        text_words = len(text.split())
+        link_words = sum(len(link.get_text(" ", strip=True).split()) for link in links)
+        is_navigation_wrapper = re.search(
+            r"\b(?:menu|nav|navigation|header|links)\b", label
+        )
+        link_density = link_words / text_words if text_words else 0.0
+        if (
+            len(links) >= 3
+            and link_density >= 0.6
+            and (is_navigation_wrapper or (len(links) >= 5 and link_density >= 0.9))
+        ):
+            tag.decompose()
+
+    # Deduplicate identical sibling content blocks using both visible text and
+    # link targets. Different descriptions or destinations remain distinct.
+    for parent in list(soup.find_all(True)):
+        seen_signatures: set[str] = set()
+        for child in list(parent.find_all(recursive=False)):
+            if not isinstance(child, Tag) or child.name not in {
+                "div",
+                "section",
+                "article",
+                "li",
+            }:
+                continue
+            child_links = child.find_all("a")
+            child_words = len(" ".join(child.stripped_strings).split())
+            linked_words = sum(
+                len(link.get_text(" ", strip=True).split()) for link in child_links
+            )
+            if (
+                len(child_links) >= 3
+                and child_words
+                and linked_words / child_words >= 0.65
+            ):
+                # Let the utility-group pass below classify repeated menus.
+                continue
+            text_signature = " ".join(child.get_text(" ", strip=True).casefold().split())
+            link_signature = tuple(
+                (
+                    " ".join(link.get_text(" ", strip=True).casefold().split()),
+                    link.get("href", "").strip(),
+                )
+                for link in child.find_all("a")
+            )
+            signature = (text_signature, link_signature)
+            if signature and signature in seen_signatures:
+                child.decompose()
+            elif signature:
+                seen_signatures.add(signature)
+
+    # Repeated utility menus may be generic div/ul wrappers without nav classes.
+    # Collapse identical link-heavy groups to one copy, keeping their destinations.
+    link_blocks: list[tuple[Tag, tuple[tuple[str, str], ...]]] = []
+    for tag in soup.find_all(["div", "ul", "ol", "section", "nav", "header"]):
+        links = tag.find_all("a")
+        if len(links) < 3:
+            continue
+        block_text = " ".join(tag.stripped_strings)
+        total_words = len(block_text.split())
+        linked_words = sum(len(link.get_text(" ", strip=True).split()) for link in links)
+        if not total_words or linked_words / total_words < 0.65:
+            continue
+        signature = tuple(
+            (
+                " ".join(link.get_text(" ", strip=True).casefold().split()),
+                link.get("href", "").strip(),
+            )
+            for link in links
+        )
+        if signature:
+            link_blocks.append((tag, signature))
+
+    minimal_link_blocks = [
+        (tag, signature)
+        for tag, signature in link_blocks
+        if not any(
+            other_signature == signature
+            and any(parent is tag for parent in other.parents)
+            for other, other_signature in link_blocks
+            if other is not tag
+        )
+    ]
+    grouped_link_blocks: dict[
+        tuple[tuple[str, str], ...], list[Tag]
+    ] = {}
+    for tag, signature in minimal_link_blocks:
+        grouped_link_blocks.setdefault(signature, []).append(tag)
+
+    for signature, blocks in grouped_link_blocks.items():
+        # Repeated, link-only groups are global utility navigation (for example,
+        # the same NetBanking and Forex Card links rendered in several headers).
+        # Remove all copies. For other exact duplicates, retain one block so an
+        # identical product card is deduplicated without losing its content.
+        utility_navigation = len(blocks) >= 3 and all(
+            sum(len(label.split()) for label, _href in signature)
+            / max(1, len(" ".join(block.stripped_strings).split()))
+            >= 0.9
+            for block in blocks
+        )
+        for block in blocks if utility_navigation else blocks[1:]:
+            if block.parent is not None:
+                block.decompose()
+
+    # TOP SEARCHES may be a non-semantic search panel outside a <nav>.
+    top_search_containers: list[Tag] = []
+    seen_container_ids: set[int] = set()
+    for heading in soup.find_all(["h1", "h2", "h3", "h4"]):
+        if " ".join(heading.get_text(" ", strip=True).split()).casefold() != "top searches":
+            continue
+        container = heading
+        for parent in heading.parents:
+            if isinstance(parent, Tag) and parent.name in {"section", "div", "ul"}:
+                container = parent
+                break
+        if id(container) not in seen_container_ids:
+            seen_container_ids.add(id(container))
+            top_search_containers.append(container)
+    for container in top_search_containers:
+        container.decompose()
 
     root = soup.find("main") or soup.find("article") or soup.body or soup
     lines = [
@@ -123,6 +334,55 @@ def _beautifulsoup_fallback_text(html_text: str) -> str:
         for line in root.get_text("\n", strip=True).splitlines()
     ]
     return "\n".join(line for line in lines if line)
+
+
+def _content_quality_score(text: str) -> float:
+    """Score distinct prose lines, discounting headings and link-like fragments."""
+    lines = list(
+        dict.fromkeys(
+            " ".join(line.split()).casefold()
+            for line in text.splitlines()
+            if line.strip()
+        )
+    )
+    substantive_words = 0
+    for line in lines:
+        word_count = len(line.split())
+        if word_count >= 5:
+            substantive_words += word_count
+        elif word_count >= 3 and line.endswith((".", "!", "?", "。", "।")):
+            # Keep short complete notices, while menu labels and headings alone
+            # remain insufficient evidence of useful page body text.
+            substantive_words += word_count
+
+    return substantive_words
+
+
+def _select_extraction_candidate(
+    trafilatura_text: str, fallback_text: str
+) -> tuple[str, str]:
+    """Prefer a materially better candidate while keeping Trafilatura for close scores."""
+    trafilatura_text = trafilatura_text.strip()
+    fallback_text = fallback_text.strip()
+    trafilatura_score = _content_quality_score(trafilatura_text)
+    fallback_score = _content_quality_score(fallback_text)
+
+    trafilatura_usable = bool(trafilatura_text) and trafilatura_score > 0
+    fallback_usable = bool(fallback_text) and fallback_score > 0
+    if not fallback_usable:
+        # Trafilatura may flatten navigation labels into a long line. Require
+        # substantive text in the cleaned DOM before accepting either candidate.
+        return "", "none"
+    if not trafilatura_usable:
+        return fallback_text, "beautifulsoup_fallback"
+
+    required_improvement = max(
+        _MIN_FALLBACK_IMPROVEMENT,
+        trafilatura_score * (_FALLBACK_IMPROVEMENT_RATIO - 1.0),
+    )
+    if fallback_score - trafilatura_score >= required_improvement:
+        return fallback_text, "beautifulsoup_fallback"
+    return trafilatura_text, "trafilatura"
 
 
 def extract_html_content(
@@ -156,17 +416,10 @@ def extract_html_content(
     )
     cleaned_traf = (trafilatura_text or "").strip()
 
-    if len(cleaned_traf) >= 40:
-        extracted_text = cleaned_traf
-        extractor_used = "trafilatura+beautifulsoup"
-    else:
-        fallback_text = _beautifulsoup_fallback_text(html_text)
-        if len(fallback_text) > len(cleaned_traf):
-            extracted_text = fallback_text
-            extractor_used = "beautifulsoup_fallback"
-        else:
-            extracted_text = cleaned_traf
-            extractor_used = "trafilatura+beautifulsoup"
+    fallback_text = _beautifulsoup_fallback_text(html_text)
+    extracted_text, extractor_used = _select_extraction_candidate(
+        cleaned_traf, fallback_text
+    )
 
     word_count = len(extracted_text.split()) if extracted_text else 0
 

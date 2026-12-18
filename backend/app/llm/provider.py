@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -28,6 +28,7 @@ class GenerationRequest(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     top_p: float = Field(default=0.9, gt=0.0, le=1.0)
     max_tokens: int = Field(default=512, ge=1, le=8192)
+    format: Literal["json"] | dict[str, Any] = "json"
 
 
 class GenerationResult(BaseModel):
@@ -40,6 +41,7 @@ class GenerationResult(BaseModel):
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     done: bool = True
+    done_reason: str | None = None
 
 
 class LLMProvider(Protocol):

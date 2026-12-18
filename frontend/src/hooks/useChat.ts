@@ -88,6 +88,7 @@ export function useChat() {
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [category, setCategoryState] = useState<CategoryId>("all");
   const sendingRef = useRef(false);
+  const requestControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     document.documentElement.lang = language === "hi" ? "hi" : "en";
@@ -127,6 +128,10 @@ export function useChat() {
     setActiveId(id);
     setCategoryState(selected?.category ?? "all");
   }, [conversations]);
+
+  const cancelRequest = useCallback(() => {
+    requestControllerRef.current?.abort();
+  }, []);
 
   const sendMessage = useCallback(
     async (raw: string, selectedCategory: CategoryId = category) => {
@@ -170,14 +175,22 @@ export function useChat() {
       setActiveId(targetId);
       setPendingId(targetId);
 
+      const requestController = new AbortController();
+      requestControllerRef.current = requestController;
       let reply: AssistantReply;
       try {
         reply = await requestAnswer({
           message: text,
           conversationId: targetId,
           category: selectedCategory,
-        });
+        }, requestController.signal);
       } catch {
+        if (requestController.signal.aborted) {
+          sendingRef.current = false;
+          requestControllerRef.current = null;
+          setPendingId(null);
+          return;
+        }
         reply = {
           text: "",
           demo: false,
@@ -214,6 +227,7 @@ export function useChat() {
         ),
       );
       sendingRef.current = false;
+      requestControllerRef.current = null;
       setPendingId(null);
     },
     [activeId, category, language],
@@ -232,6 +246,7 @@ export function useChat() {
     sending: pendingId !== null && pendingId === activeId,
     busy: pendingId !== null,
     sendMessage,
+    cancelRequest,
     startNewConversation,
     selectConversation,
   };

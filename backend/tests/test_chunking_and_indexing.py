@@ -21,6 +21,7 @@ from app.database.session import (  # noqa: E402
     init_db,
 )
 from app.ingestion.chunker import chunk_document  # noqa: E402
+from app.ingestion.indexer import parse_args as parse_indexer_args  # noqa: E402
 from app.ingestion.indexer import run_indexing_pipeline  # noqa: E402
 from app.models.chunks import DocumentChunk  # noqa: E402
 from app.models.crawl import CrawlUrlState, CrawledDocument, DocumentPage  # noqa: E402
@@ -302,6 +303,153 @@ def test_indexing_is_idempotent_and_replaces_changed_content(
     assert all(len(json.loads(chunk.embedding_json)) == 384 for chunk in chunks)
     assert len(fake_embedder.encoded_texts) > calls_before_content_change
     engine.dispose()
+
+
+def test_excluded_urls_match_source_and_canonical_without_indexing_documents(
+    tmp_path: Path, fake_embedder: FakePassageEmbedder
+) -> None:
+    db_path = tmp_path / "exclude-new.db"
+    engine = create_sqlite_engine(db_path)
+    init_db(engine)
+    session_factory = create_session_factory(engine)
+    with session_factory.begin() as session:
+        source_match = _create_document(
+            session,
+            url="https://fixture.invalid/source-match",
+            category="html",
+            text=f"{_FIXTURE_ONLY} source matched document content.",
+            pages=[(1, "Preserved source matched page.")],
+        )
+        source_match.source_url = "https://fixture.invalid/excluded-source"
+        canonical_match = _create_document(
+            session,
+            url="https://fixture.invalid/canonical-match",
+            category="html",
+            text=f"{_FIXTURE_ONLY} canonical matched document content.",
+            pages=[(1, "Preserved canonical matched page.")],
+        )
+        canonical_match.canonical_url = "https://fixture.invalid/excluded-canonical"
+        normal = _create_document(
+            session,
+            url="https://fixture.invalid/normal",
+            category="html",
+            text=f"{_FIXTURE_ONLY} normal document content remains indexed.",
+        )
+        excluded_ids = {source_match.id, canonical_match.id}
+        normal_id = normal.id
+    engine.dispose()
+
+    summary = run_indexing_pipeline(
+        db_path=db_path,
+        chunk_target_tokens=8,
+        chunk_max_tokens=10,
+        chunk_overlap_tokens=2,
+        embedder=fake_embedder,
+        exclude_urls=[
+            "https://fixture.invalid/excluded-source",
+            "https://fixture.invalid/excluded-canonical",
+        ],
+    )
+
+    engine = create_sqlite_engine(db_path)
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        documents = session.scalars(select(CrawledDocument)).all()
+        chunks = session.scalars(select(DocumentChunk)).all()
+        pages = session.scalars(select(DocumentPage)).all()
+    engine.dispose()
+
+    assert summary.documents_excluded == 2
+    assert summary.documents_indexed == 1
+    assert summary.chunks_created > 0
+    assert len(fake_embedder.encoded_texts) == summary.chunks_created
+    assert {document.id for document in documents} == excluded_ids | {normal_id}
+    assert {chunk.document_id for chunk in chunks} == {normal_id}
+    assert {page.document_id for page in pages} == excluded_ids
+
+
+def test_excluding_previously_indexed_document_deletes_only_its_chunks(
+    tmp_path: Path, fake_embedder: FakePassageEmbedder
+) -> None:
+    db_path = tmp_path / "exclude-later.db"
+    engine = create_sqlite_engine(db_path)
+    init_db(engine)
+    session_factory = create_session_factory(engine)
+    with session_factory.begin() as session:
+        excluded = _create_document(
+            session,
+            url="https://fixture.invalid/excluded-later",
+            category="html",
+            text=f"{_FIXTURE_ONLY} previously indexed content to exclude.",
+            pages=[(1, "Original page record remains intact.")],
+        )
+        normal = _create_document(
+            session,
+            url="https://fixture.invalid/retained",
+            category="html",
+            text=f"{_FIXTURE_ONLY} another indexed document to retain.",
+        )
+        excluded_id = excluded.id
+        normal_id = normal.id
+    engine.dispose()
+
+    initial = run_indexing_pipeline(
+        db_path=db_path,
+        chunk_target_tokens=8,
+        chunk_max_tokens=10,
+        chunk_overlap_tokens=2,
+        embedder=fake_embedder,
+    )
+    before_excluded_chunks = _load_chunks(db_path, excluded_id)
+    before_normal_chunks = _load_chunks(db_path, normal_id)
+    encoded_before_exclusion = len(fake_embedder.encoded_texts)
+
+    excluded_run = run_indexing_pipeline(
+        db_path=db_path,
+        chunk_target_tokens=8,
+        chunk_max_tokens=10,
+        chunk_overlap_tokens=2,
+        embedder=fake_embedder,
+        exclude_urls=["https://fixture.invalid/excluded-later"],
+    )
+
+    engine = create_sqlite_engine(db_path)
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        excluded_document = session.get(CrawledDocument, excluded_id)
+        assert excluded_document is not None
+        assert excluded_document.extracted_text.endswith("previously indexed content to exclude.")
+        assert len(excluded_document.pages) == 1
+        assert excluded_document.pages[0].text == "Original page record remains intact."
+        remaining_chunks = session.scalars(select(DocumentChunk)).all()
+    engine.dispose()
+
+    assert initial.documents_indexed == 2
+    assert before_excluded_chunks
+    assert excluded_run.documents_excluded == 1
+    assert excluded_run.chunks_deleted == len(before_excluded_chunks)
+    assert _load_chunks(db_path, excluded_id) == []
+    assert [chunk.id for chunk in _load_chunks(db_path, normal_id)] == [
+        chunk.id for chunk in before_normal_chunks
+    ]
+    assert {chunk.document_id for chunk in remaining_chunks} == {normal_id}
+    assert len(fake_embedder.encoded_texts) == encoded_before_exclusion
+
+
+def test_indexer_cli_accepts_repeated_exclude_url_arguments() -> None:
+    args = parse_indexer_args(
+        [
+            "--exclude-url",
+            "https://fixture.invalid/one",
+            "--exclude-url",
+            "https://fixture.invalid/two",
+        ]
+    )
+
+    assert args.exclude_url == [
+        "https://fixture.invalid/one",
+        "https://fixture.invalid/two",
+    ]
 
 
 def test_indexing_replaces_chunks_when_provenance_metadata_changes(

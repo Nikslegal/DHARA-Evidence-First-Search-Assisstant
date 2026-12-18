@@ -365,18 +365,25 @@ def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> Non
                     }],
                 }
             else:
-                evidence_id = next(
-                    item["evidence_id"]
+                claim = payload["claims"][0]
+                evidence_id = claim["cited_evidence_ids"][0]
+                sentence_index = next(
+                    candidate["sentence_index"]
                     for item in payload["evidence"]
-                    if item["cited_for_claim"]
+                    if item["evidence_id"] == evidence_id
+                    for candidate in item["sentence_candidates"]
                 )
-                result = {
+                result = {"assessments": [{
+                    "claim_id": claim["claim_id"],
                     "status": "supported",
                     "explanation": "Synthetic assessment.",
                     "supporting_evidence_ids": [evidence_id],
                     "contradicting_evidence_ids": [],
-                    "supporting_quotes": [],
-                }
+                    "supporting_quotes": [{
+                        "evidence_id": evidence_id,
+                        "sentence_index": sentence_index,
+                    }],
+                }]}
             return GenerationResult(text=json.dumps(result), model="fake")
 
         async def aclose(self) -> None:

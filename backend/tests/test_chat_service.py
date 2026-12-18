@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime
+import logging
 import threading
 from types import SimpleNamespace
 
@@ -17,7 +18,11 @@ from app.schemas.answer import AnswerRequest
 from app.schemas.retrieval import HybridRetrievedChunk
 from app.database.runtime import DatabaseRuntime, DatabaseUnavailableError
 from app.database.session import create_db_engine, create_session_factory
-from app.services.chat import ChatOrchestrationError, ChatService
+from app.services.chat import (
+    ChatOrchestrationError,
+    ChatService,
+    _relevant_evidence_bundle,
+)
 
 
 STAMP = datetime(2025, 1, 2, tzinfo=UTC)
@@ -28,6 +33,7 @@ def _chunk(
     chunk_id: int = 41,
     text: str = "Synthetic evidence states that the sample service is available.",
     source_url: str = "https://au.bank.in/fixture",
+    title: str = "Synthetic fixture",
 ) -> HybridRetrievedChunk:
     return HybridRetrievedChunk(
         chunk_id=chunk_id,
@@ -36,7 +42,7 @@ def _chunk(
         text=text,
         source_url=source_url,
         canonical_url=source_url,
-        title="Synthetic fixture",
+        title=title,
         category="fixture",
         section_heading="Synthetic section",
         page_number=None,
@@ -50,14 +56,302 @@ def _chunk(
     )
 
 
+def test_query_relevance_filter_keeps_eligibility_evidence_and_excludes_related_noise() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(chunk_id=41, text="Savings account eligibility criteria: applicants must meet requirement X and submit document Y."),
+        _chunk(chunk_id=42, text="Opening multiple savings accounts is restricted under BSDBA."),
+        _chunk(chunk_id=43, text="Inactive accounts may be reactivated; Family Banking campaign details."),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        "What are the eligibility criteria for opening a savings account?", bundle,
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [41]
+    assert filtered.citations == (bundle.evidence[0].citation,)
+
+
+def test_general_savings_eligibility_excludes_campaign_specific_eligibility() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=61,
+            text="Applicants must provide government-issued identity documents.",
+            title="Savings Account Eligibility and Documents",
+            source_url="https://au.bank.in/savings-account/eligibility",
+        ),
+        _chunk(
+            chunk_id=62,
+            text="Eligibility criteria for Family Banking Royale campaign rewards.",
+            title="Family Banking Royale Campaign Eligibility",
+            source_url="https://au.bank.in/campaigns/family-banking-royale",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        "What are the eligibility criteria for opening a savings account?", bundle,
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [61]
+    assert filtered.citations == (bundle.evidence[0].citation,)
+
+
+def test_explicit_family_banking_royale_query_retains_campaign_evidence() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=63,
+            text="Eligibility criteria for Family Banking Royale campaign rewards.",
+            title="Family Banking Royale Campaign Eligibility",
+            source_url="https://au.bank.in/campaigns/family-banking-royale",
+        ),
+        _chunk(
+            chunk_id=69,
+            text="Premium banking solution eligibility and benefits.",
+            title="AU Royale Business Premium Banking Solution",
+            source_url="https://au.bank.in/business/royale-premium",
+        ),
+        _chunk(
+            chunk_id=70,
+            text="Salary account eligibility and rewards.",
+            title="AU Royale Salary Account",
+            source_url="https://au.bank.in/accounts/royale-salary",
+        ),
+        _chunk(
+            chunk_id=71,
+            text="Eligibility criteria and monthly balance requirements.",
+            title="M Circle",
+            source_url="https://au.bank.in/campaign/tnc/m-circle",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        "What are the eligibility criteria for Family Banking Royale campaign?", bundle,
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [63]
+    assert filtered.citations == (bundle.evidence[0].citation,)
+
+
+def test_other_named_campaign_is_not_forced_to_family_banking_royale() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=72,
+            text="AU Star Rewards campaign eligibility and reward details.",
+            title="AU Star Rewards Campaign",
+            source_url="https://au.bank.in/campaign/au-star-rewards",
+        ),
+        _chunk(
+            chunk_id=73,
+            text="Family Banking Royale campaign eligibility and rewards.",
+            title="Family Banking Royale",
+            source_url="https://au.bank.in/campaign/tnc/family-banking-royale",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        "What are the eligibility criteria for the AU Star Rewards campaign?", bundle,
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [72]
+
+
+def test_missing_exact_campaign_evidence_leads_to_safe_abstention() -> None:
+    factory = ProviderFactory()
+    result = asyncio.run(_service(
+        chunks=[_chunk(
+            chunk_id=74,
+            text="AU Royale Salary Account eligibility details.",
+            title="AU Royale Salary Account",
+            source_url="https://au.bank.in/accounts/royale-salary",
+        )],
+        provider_factory=factory,
+    ).handle_chat(AnswerRequest(
+        query="What are the eligibility criteria for the Family Banking Royale campaign?"
+    )))
+
+    assert result.evidence.evidence == ()
+    assert result.verification.answer.status == "abstained"
+    assert result.verification.answer.claims == ()
+    assert factory.provider is not None and factory.provider.calls == 0
+
+
+def test_eligibility_intent_keeps_main_section_and_excludes_campaign_for_both_intents() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=64,
+            text="Applicants can apply by submitting proof of identity and address.",
+            title="Eligibility and Documents Required for a Savings Account",
+            source_url="https://au.bank.in/savings-account/eligibility",
+        ),
+        _chunk(
+            chunk_id=65,
+            text="Eligibility criteria apply to Family Banking Royale campaign rewards.",
+            title="Family Banking Royale Campaign Eligibility",
+            source_url="https://au.bank.in/campaigns/family-banking-royale",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    general = _relevant_evidence_bundle(
+        "What are the eligibility criteria for opening a savings account with AU Bank?",
+        bundle,
+    )
+    campaign = _relevant_evidence_bundle(
+        "What are the eligibility criteria for Family Banking Royale campaign?", bundle,
+    )
+
+    assert [item.chunk_id for item in general.evidence] == [64]
+    assert general.citations == (bundle.evidence[0].citation,)
+    assert [item.chunk_id for item in campaign.evidence] == [65]
+    assert campaign.citations == (bundle.evidence[1].citation,)
+
+
+def test_general_eligibility_uses_specific_intent_not_generic_offer_or_document_terms() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=66,
+            text=(
+                "The general eligibility criteria for opening a savings account are: "
+                "minimum age 18, with identity and address documents. We offer "
+                "digital account services to eligible customers."
+            ),
+            title="Eligibility & Documents Required for a Savings Account | AU Small Finance Bank",
+            source_url="https://www.au.bank.in/blogs/eligibility-criteria-and-documents-required-to-open-savings-account",
+        ),
+        _chunk(
+            chunk_id=67,
+            text=(
+                "For managing multiple accounts, documents and account requirements "
+                "apply. A BSDBA holder cannot open another savings account with the bank."
+            ),
+            title="Can 2 Savings Account be Opened in the Same Bank? | AU Small Finance Bank",
+            source_url="https://www.au.bank.in/blogs/open-2-savings-account-in-same-bank",
+        ),
+        _chunk(
+            chunk_id=68,
+            text="Family Banking Royale campaign eligibility criteria and monthly balance rewards.",
+            title="Family Banking Royale | AU Small Finance Bank",
+            source_url="https://www.au.bank.in/campaign/tnc/family-banking-royale",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    general = _relevant_evidence_bundle(
+        "What are the eligibility criteria for opening a savings account with AU Bank?",
+        bundle,
+    )
+    campaign = _relevant_evidence_bundle(
+        "What are the eligibility criteria and monthly balance requirements for Family Banking Royale rewards?",
+        bundle,
+    )
+
+    assert [item.chunk_id for item in general.evidence] == [66]
+    assert [item.chunk_id for item in campaign.evidence] == [68]
+
+
+def test_live_failure_pattern_filters_generation_verification_and_response_inputs() -> None:
+    chunks = [
+        _chunk(chunk_id=51, text="Eligibility criteria and required documents for opening a savings account."),
+        _chunk(chunk_id=52, text="Opening two savings accounts in one bank is restricted under BSDBA.").model_copy(
+            update={"bm25_rank": None, "vector_rank": 1, "vector_score": 0.8962}
+        ),
+        _chunk(chunk_id=53, text="Account opening process: submit the application and identity proof."),
+        _chunk(chunk_id=54, text="Inactive savings accounts may need reactivation.").model_copy(
+            update={"bm25_rank": None, "vector_rank": 2, "vector_score": 0.8950}
+        ),
+        _chunk(chunk_id=55, text="Family Banking Royale campaign eligibility and benefits.").model_copy(
+            update={"bm25_rank": None, "vector_rank": 3, "vector_score": 0.8928}
+        ),
+    ]
+    factory = ProviderFactory()
+    result = asyncio.run(_service(
+        chunks=chunks, provider_factory=factory,
+    ).handle_chat(AnswerRequest(
+        query="What are the eligibility criteria for opening a savings account with AU Bank?"
+    )))
+
+    assert [item.chunk_id for item in result.evidence.evidence] == [51]
+    assert factory.provider is not None
+    generation_payload = json.loads(factory.provider.requests[0].messages[-1].content.split("\n", 1)[1])
+    verification_payload = json.loads(factory.provider.requests[1].messages[-1].content.split("\n", 1)[1])
+    assert [item["evidence_id"] for item in generation_payload["evidence"]] == [
+        item.evidence_id for item in result.evidence.evidence
+    ]
+    assert [item["evidence_id"] for item in verification_payload["evidence"]] == [
+        item.evidence_id for item in result.evidence.evidence
+    ]
+
+
+def test_query_relevance_filter_keeps_high_confidence_semantic_only_evidence() -> None:
+    result = _chunk(text="Applicants must provide identity documents to open an account.").model_copy(
+        update={"bm25_rank": None, "vector_rank": 1, "vector_score": 0.86}
+    )
+    bundle = build_evidence_bundle([result], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle("Which identity documents are required?", bundle)
+
+    assert filtered.evidence == bundle.evidence
+    assert filtered.citations == bundle.citations
+
+
+@pytest.mark.parametrize(("query", "text"), [
+    (
+        "Which identity documents are required?",
+        "Applicants must provide identity documents to open an account.",
+    ),
+    (
+        "कौन से पहचान दस्तावेज़ आवश्यक हैं?",
+        "खाता खोलने के लिए पहचान दस्तावेज़ जमा करना आवश्यक है।",
+    ),
+])
+def test_relevant_semantic_only_evidence_requires_topical_overlap_and_is_retained(
+    query: str, text: str,
+) -> None:
+    result = _chunk(text=text).model_copy(
+        update={"bm25_rank": None, "vector_rank": 1, "vector_score": 0.896}
+    )
+    bundle = build_evidence_bundle([result], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(query, bundle)
+
+    assert filtered.evidence == bundle.evidence
+
+
+def test_semantic_similarity_alone_does_not_retain_unrelated_campaign_eligibility() -> None:
+    result = _chunk(text="Family Banking Royale campaign eligibility and benefits.").model_copy(
+        update={"bm25_rank": None, "vector_rank": 1, "vector_score": 0.99}
+    )
+    bundle = build_evidence_bundle([result], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        "What are the eligibility criteria for opening a savings account?", bundle,
+    )
+
+    assert filtered.evidence == ()
+
+
+def test_query_relevance_filter_returns_empty_bundle_when_no_relevant_evidence() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(text="Inactive accounts may be reactivated."),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        "What are the eligibility requirements for opening an account?", bundle,
+    )
+
+    assert filtered.evidence == ()
+    assert filtered.citations == ()
+    assert filtered.status == "no_retrieval_results"
+    assert filtered.abstention_reason == "no_evidence"
+
+
 class FakeProvider:
     def __init__(self, *, fail_on_call: int | None = None, two_claims: bool = False):
         self.calls = 0
         self.closed = False
         self.fail_on_call = fail_on_call
         self.two_claims = two_claims
+        self.requests: list[GenerationRequest] = []
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
+        self.requests.append(request)
         self.calls += 1
         if self.calls == self.fail_on_call:
             raise RuntimeError("synthetic provider failure")
@@ -82,20 +376,28 @@ class FakeProvider:
                 "claims": claims,
             }
         else:
-            claim_id = user_payload["claim"]["claim_id"]
-            evidence_id = next(
-                item["evidence_id"]
-                for item in user_payload["evidence"]
-                if item["cited_for_claim"]
-            )
-            supported = claim_id == "c1"
-            output = {
-                "status": "supported" if supported else "insufficient",
-                "explanation": "Synthetic assessment.",
-                "supporting_evidence_ids": [evidence_id] if supported else [],
-                "contradicting_evidence_ids": [],
-                "supporting_quotes": [],
-            }
+            assessments = []
+            for claim in user_payload["claims"]:
+                evidence_id = claim["cited_evidence_ids"][0]
+                sentence_index = next(
+                    candidate["sentence_index"]
+                    for item in user_payload["evidence"]
+                    if item["evidence_id"] == evidence_id
+                    for candidate in item["sentence_candidates"]
+                )
+                supported = claim["claim_id"] == "c1"
+                assessments.append({
+                    "claim_id": claim["claim_id"],
+                    "status": "supported" if supported else "insufficient",
+                    "explanation": "Synthetic assessment.",
+                    "supporting_evidence_ids": [evidence_id] if supported else [],
+                    "contradicting_evidence_ids": [],
+                    "supporting_quotes": ([{
+                        "evidence_id": evidence_id,
+                        "sentence_index": sentence_index,
+                    }] if supported else []),
+                })
+            output = {"assessments": assessments}
         return GenerationResult(text=json.dumps(output), model="fake")
 
     async def aclose(self) -> None:
@@ -145,13 +447,14 @@ def _service(
     return ChatService(**kwargs)
 
 
-def test_successful_orchestration_returns_verified_answer_and_provenance() -> None:
+def test_successful_orchestration_returns_verified_answer_and_provenance(caplog) -> None:
     factory = ProviderFactory()
-    result = asyncio.run(
-        _service(provider_factory=factory).handle_chat(
-            AnswerRequest(query="What does the synthetic fixture say?")
+    with caplog.at_level(logging.INFO):
+        result = asyncio.run(
+            _service(provider_factory=factory).handle_chat(
+                AnswerRequest(query="Is the sample service available?")
+            )
         )
-    )
 
     assert result.verification.status == "verified"
     assert result.verification.answer.status == "answered"
@@ -162,6 +465,20 @@ def test_successful_orchestration_returns_verified_answer_and_provenance() -> No
     assert result.evidence.evidence[0].text == _chunk().text
     assert factory.provider is not None and factory.provider.calls == 2
     assert factory.provider.closed
+    stage_logs = [
+        record.getMessage() for record in caplog.records
+        if record.getMessage().startswith("chat_stage=")
+    ]
+    assert {line.split()[0] for line in stage_logs} == {
+        "chat_stage=retrieval",
+        "chat_stage=metadata_loading",
+        "chat_stage=evidence_preparation",
+        "chat_stage=answer_generation_provider",
+        "chat_stage=batch_verification_provider",
+        "chat_stage=total_request",
+    }
+    assert all("duration_ms=" in line for line in stage_logs)
+    assert all("sample service" not in line for line in stage_logs)
 
 
 def test_empty_retrieval_abstains_without_provider_calls() -> None:

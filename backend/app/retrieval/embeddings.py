@@ -40,8 +40,9 @@ class _TransformersCpuBackend:
     def __init__(self, model_path: Path) -> None:
         if not model_path.is_dir():
             raise EmbeddingModelError(
-                f"Local embedding model not found at {model_path}. "
-                "Download it explicitly using the command in backend/README.md."
+                f"Local embedding model directory not found at {model_path}. "
+                "Download intfloat/multilingual-e5-small into this directory; "
+                "see the model setup instructions in backend/README.md."
             )
         try:
             import torch

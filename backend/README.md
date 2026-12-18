@@ -26,7 +26,9 @@ When evidence is missing, invalid, or insufficient, it abstains.
 
 The frontend calls `POST /api/v1/chat`; the backend remains independently
 configurable through environment variables. See the [API section](#api) and
-the frontend's `VITE_API_BASE_URL` setting.
+the frontend's `VITE_API_BASE_URL` and `VITE_CHAT_TIMEOUT_MS` settings. The
+frontend timeout defaults to 300 seconds so the sequential generation and
+verification calls can each use their configured 120-second Ollama timeout.
 
 ## Database architecture
 
@@ -156,13 +158,47 @@ validated evidence excerpts. Its claim references are resolved by the backend
 to retrieved evidence/citation IDs; the independent verifier decides which
 claims can appear in the final response.
 
-The adapter intentionally accepts loopback Ollama endpoints only, so run the
-API on the Windows host that runs Ollama. A Python container cannot reach the
-host's loopback endpoint through `host.docker.internal` under this restriction.
-For full chat retrieval, the Python environment also needs the configured local
-multilingual E5 embedding model at `EMBEDDING_MODEL_PATH`; the retrieval path
-uses Torch and Transformers to run it. The Ollama adapter itself adds no Python
-dependency.
+The adapter accepts loopback Ollama endpoints for a host-run API and
+`host.docker.internal` for the Linux backend container to reach Ollama on the
+Windows host. The container uses this host name through its Compose
+configuration. For full chat retrieval, the configured multilingual E5 model
+must also be present locally at `EMBEDDING_MODEL_PATH`; the retrieval path uses
+Torch and Transformers and does not download model files at runtime.
+
+### Containerized backend
+
+Build and start the backend with the existing PostgreSQL service from the
+repository root:
+
+```powershell
+docker compose --env-file .env -f infra\docker-compose.yml up --build -d backend
+```
+
+The backend waits for PostgreSQL's health check and connects to `postgres:5432`
+on the existing Compose network. The container entrypoint rewrites only the
+host and port of the existing `DATABASE_URL` in memory, preserving its escaped
+credentials and query options without logging them. The existing
+`dhara_postgres_data` volume and host port `5433` are preserved. The service
+publishes the API on `127.0.0.1:8000`. Ollama is reached at
+`host.docker.internal:11434`.
+
+The image intentionally excludes `.env`, local environments, downloaded data,
+and model assets. The embedding path inside the container defaults to
+`/app/data/models/multilingual-e5-small`. Compose mounts the host directory
+`data/models/multilingual-e5-small` there read-only, and fails container setup
+if that host directory is absent. Obtain the model explicitly before starting
+the backend; Docker image builds never download it. From the repository root,
+run:
+
+```powershell
+New-Item -ItemType Directory -Force data\models\multilingual-e5-small | Out-Null
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='intfloat/multilingual-e5-small', local_dir='data/models/multilingual-e5-small')"
+```
+
+The API can start without model files only when the configured bind source is
+present; vector retrieval and chat requests using hybrid retrieval fail
+explicitly until the valid model assets are available. The missing-model error
+identifies the configured path and points to these instructions.
 
 With Python 3.11 and the backend requirements installed, start the API and
 frontend in separate PowerShell windows. From the repository root:
@@ -178,12 +214,11 @@ npm run dev
 ```
 
 Set `VITE_API_BASE_URL=http://127.0.0.1:8000` for the frontend and configure
-that exact frontend origin in `API_CORS_ORIGINS`. The current frontend aborts
-chat requests after 30 seconds, while the backend allows up to 120 seconds per
-Ollama call and performs separate draft and verification calls. A slow local
-model can therefore exceed the browser timeout; adjust the frontend timeout if
-local inference routinely takes longer. No frontend change is made by this
-backend implementation.
+that exact frontend origin in `API_CORS_ORIGINS`. `VITE_CHAT_TIMEOUT_MS`
+controls the browser request timeout and defaults to 300000 milliseconds. The
+backend allows up to 120 seconds for each of its separate draft and verification
+calls; increase the frontend timeout if local inference routinely needs more
+time.
 
 ## Embedding vector backfill
 

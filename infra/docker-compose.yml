@@ -18,5 +18,50 @@ services:
       retries: 12
       start_period: 10s
 
+  backend:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      LLM_OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      EMBEDDING_MODEL_PATH: "/app/data/models/multilingual-e5-small"
+      DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-dhara}:${POSTGRES_PASSWORD}@localhost:5433/${POSTGRES_DB:-dhara}"
+    volumes:
+      - type: bind
+        source: ../data/models/multilingual-e5-small
+        target: /app/data/models/multilingual-e5-small
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../data/reports
+        target: /app/data/reports
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../data/crawl
+        target: /app/data/crawl
+        bind:
+          create_host_path: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8000:8000"
+    command:
+      - uvicorn
+      - app.main:app
+      - --app-dir
+      - backend
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   dhara_postgres_data:

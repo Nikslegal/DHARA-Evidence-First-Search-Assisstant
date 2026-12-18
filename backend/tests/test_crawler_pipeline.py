@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import httpx
 import pymupdf
@@ -19,7 +20,7 @@ from app.crawler.cli import main as cli_main, parse_args  # noqa: E402
 from app.crawler.fetcher import PerHostRateLimiter, fetch_url, parse_retry_after_seconds  # noqa: E402
 from app.crawler.robots import parse_robots_txt  # noqa: E402
 from app.database.session import create_session_factory, create_sqlite_engine, init_db  # noqa: E402
-from app.ingestion.pipeline import run_crawl_pipeline  # noqa: E402
+from app.ingestion.pipeline import _soft_404_reason, run_crawl_pipeline  # noqa: E402
 from app.models.crawl import CrawlRunCheckpoint, CrawlUrlState, CrawledDocument, DocumentPage  # noqa: E402
 
 ROBOTS_TXT = """
@@ -114,6 +115,164 @@ def test_rate_limiter_and_retry_after_parsing() -> None:
     assert parse_retry_after_seconds("12") == 12.0
     assert parse_retry_after_seconds("300", max_seconds=60.0) == 60.0
     assert parse_retry_after_seconds("invalid") is None
+
+
+def test_soft_404_detection_is_narrow_and_does_not_reject_short_valid_pages() -> None:
+    cases = [
+        (
+            "  404  ",
+            "We are sorry, the requested page no longer exists. Please visit our home page.",
+            "soft_404:title_404",
+        ),
+        (
+            "Page unavailable",
+            "Sorry, the page you are looking for no longer exists. Please check the address.",
+            "soft_404:not_found_message",
+        ),
+        ("Director Profile", "Director profile.", None),
+        ("Branch Notice", "Closed on 26 January.", None),
+        (
+            "Savings Account",
+            "Customers can open a savings account after reviewing the published eligibility requirements and applicable terms.",
+            None,
+        ),
+    ]
+
+    for title, extracted_text, expected_reason in cases:
+        extracted = SimpleNamespace(title=title, extracted_text=extracted_text)
+        assert _soft_404_reason(extracted) == expected_reason
+
+    valid_page = SimpleNamespace(title="Account details", extracted_text="Current account information.")
+    assert _soft_404_reason(
+        valid_page,
+        requested_url="https://www.au.bank.in/a-product?source=sitemap",
+        final_url="https://www.au.bank.in/",
+    ) == "soft_404:redirected_to_homepage"
+    assert _soft_404_reason(
+        valid_page,
+        requested_url="https://www.au.bank.in/",
+        final_url="https://www.au.bank.in/",
+    ) is None
+    assert _soft_404_reason(
+        valid_page,
+        requested_url="https://www.au.bank.in/old-product",
+        final_url="https://www.au.bank.in/current-product",
+    ) is None
+    assert _soft_404_reason(
+        valid_page,
+        requested_url="https://www.au.bank.in/old-product",
+        final_url="https://www.au.bank.in/",
+    ) == "soft_404:redirected_to_homepage"
+
+
+@respx.mock
+def test_soft_404_response_is_skipped_and_not_persisted(tmp_path: Path) -> None:
+    inventory_path = tmp_path / "inventory.csv"
+    db_path = tmp_path / "soft_404.db"
+    robots_path = tmp_path / "robots.txt"
+    _write_inventory_csv(inventory_path)
+    inventory_path.write_text(
+        inventory_path.read_text(encoding="utf-8").replace(
+            "https://www.au.bank.in/a-home", "https://www.au.bank.in/404"
+        ),
+        encoding="utf-8",
+    )
+    robots_path.write_text(ROBOTS_TXT, encoding="utf-8")
+    respx.get("https://www.au.bank.in/404").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text=(
+                "<html><head><title>404</title></head><body><main>"
+                "<h1>Page unavailable</h1><p>The requested page no longer exists. "
+                "Please use the site navigation to find current information.</p>"
+                "</main></body></html>"
+            ),
+        )
+    )
+
+    summary = run_crawl_pipeline(
+        mode="smoke",
+        db_path=db_path,
+        inventory_csv_path=inventory_path,
+        robots_file=robots_path,
+        limit=1,
+        request_delay_seconds=0.0,
+        sleep_fn=lambda _: None,
+    )
+
+    assert summary.success_in_run == 0
+    assert summary.skipped_in_run == 1
+    engine = create_sqlite_engine(db_path)
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        state = session.get(CrawlUrlState, "https://www.au.bank.in/404")
+        assert state is not None
+        assert state.status == "skipped"
+        assert state.status_reason == "soft_404:title_404"
+        assert session.scalar(
+            select(CrawledDocument).where(
+                CrawledDocument.normalized_url == "https://www.au.bank.in/404"
+            )
+        ) is None
+    engine.dispose()
+
+
+@respx.mock
+def test_homepage_redirect_response_is_skipped_and_not_persisted(tmp_path: Path) -> None:
+    inventory_path = tmp_path / "inventory.csv"
+    db_path = tmp_path / "homepage_redirect.db"
+    robots_path = tmp_path / "robots.txt"
+    _write_inventory_csv(inventory_path)
+    inventory_rows = inventory_path.read_text(encoding="utf-8").splitlines()
+    inventory_path.write_text(
+        "\n".join(
+            [inventory_rows[0], inventory_rows[1].replace(
+                "https://www.au.bank.in/a-home", "https://www.au.bank.in/old-product"
+            )]
+        ) + "\n",
+        encoding="utf-8",
+    )
+    robots_path.write_text(ROBOTS_TXT, encoding="utf-8")
+    respx.get("https://www.au.bank.in/old-product").mock(
+        return_value=httpx.Response(
+            302,
+            headers={"location": "https://www.au.bank.in/"},
+        )
+    )
+    respx.get("https://www.au.bank.in/").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text="<html><head><title>AU Bank</title></head><body>Welcome.</body></html>",
+        )
+    )
+
+    summary = run_crawl_pipeline(
+        mode="smoke",
+        db_path=db_path,
+        inventory_csv_path=inventory_path,
+        robots_file=robots_path,
+        limit=1,
+        request_delay_seconds=0.0,
+        sleep_fn=lambda _: None,
+    )
+
+    assert summary.success_in_run == 0
+    assert summary.skipped_in_run == 1
+    engine = create_sqlite_engine(db_path)
+    session_factory = create_session_factory(engine)
+    with session_factory() as session:
+        state = session.get(CrawlUrlState, "https://www.au.bank.in/old-product")
+        assert state is not None
+        assert state.status == "skipped"
+        assert state.status_reason == "soft_404:redirected_to_homepage"
+        assert session.scalar(
+            select(CrawledDocument).where(
+                CrawledDocument.normalized_url == "https://www.au.bank.in/old-product"
+            )
+        ) is None
+    engine.dispose()
 
 
 @respx.mock

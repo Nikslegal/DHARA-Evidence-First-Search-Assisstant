@@ -84,6 +84,7 @@ def run_indexing_pipeline(
     chunk_max_tokens: int | None = None,
     chunk_overlap_tokens: int | None = None,
     embedder: PassageEmbedder | None = None,
+    exclude_urls: list[str] | None = None,
 ) -> IndexingSummary:
     """Index all stored documents atomically, replacing chunks when source hashes change."""
     settings = get_settings()
@@ -103,6 +104,7 @@ def run_indexing_pipeline(
         if chunk_overlap_tokens is None
         else chunk_overlap_tokens
     )
+    excluded_urls = set(exclude_urls or [])
     active_embedder = (
         embedder
         if embedder is not None
@@ -123,6 +125,7 @@ def run_indexing_pipeline(
         documents_reindexed = 0
         documents_skipped_unchanged = 0
         documents_empty = 0
+        documents_excluded = 0
         chunks_created = 0
         chunks_deleted = 0
 
@@ -135,6 +138,25 @@ def run_indexing_pipeline(
             documents_scanned = len(documents)
 
             for document in documents:
+                if (
+                    document.source_url in excluded_urls
+                    or document.canonical_url in excluded_urls
+                ):
+                    existing_chunk_count = session.scalar(
+                        select(func.count())
+                        .select_from(DocumentChunk)
+                        .where(DocumentChunk.document_id == document.id)
+                    ) or 0
+                    if existing_chunk_count:
+                        session.execute(
+                            delete(DocumentChunk).where(
+                                DocumentChunk.document_id == document.id
+                            )
+                        )
+                        chunks_deleted += existing_chunk_count
+                    documents_excluded += 1
+                    continue
+
                 existing_chunks = session.scalars(
                     select(DocumentChunk)
                     .where(DocumentChunk.document_id == document.id)
@@ -262,6 +284,7 @@ def run_indexing_pipeline(
             documents_reindexed=documents_reindexed,
             documents_skipped_unchanged=documents_skipped_unchanged,
             documents_empty=documents_empty,
+            documents_excluded=documents_excluded,
             chunks_created=chunks_created,
             chunks_deleted=chunks_deleted,
             total_chunks_in_db=total_chunks,
@@ -299,6 +322,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=settings.chunk_overlap_tokens,
         help="Requested overlap in lexical tokens.",
     )
+    parser.add_argument(
+        "--exclude-url",
+        action="append",
+        default=None,
+        help="Exact source or canonical URL to exclude from indexing; repeat to exclude more.",
+    )
     return parser.parse_args(argv)
 
 
@@ -309,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
         chunk_target_tokens=args.target_tokens,
         chunk_max_tokens=args.max_tokens,
         chunk_overlap_tokens=args.overlap_tokens,
+        exclude_urls=args.exclude_url,
     )
     print(f"SQLite DB: {summary.db_path}")
     print(
@@ -317,7 +347,8 @@ def main(argv: list[str] | None = None) -> int:
         f"indexed={summary.documents_indexed}, "
         f"reindexed={summary.documents_reindexed}, "
         f"unchanged={summary.documents_skipped_unchanged}, "
-        f"empty={summary.documents_empty}"
+        f"empty={summary.documents_empty}, "
+        f"excluded={summary.documents_excluded}"
     )
     print(
         "Chunk counts -> "

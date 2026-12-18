@@ -89,6 +89,41 @@ def test_postgresql_tokenizer_keeps_existing_english_tokenization() -> None:
     ]
 
 
+@pytest.mark.parametrize(("query", "expected"), [
+    (
+        "What are the eligibility criteria for opening a savings account with AU Bank?",
+        ["eligibility", "criteria", "opening", "savings", "account"],
+    ),
+    (
+        "eligibility criteria opening savings account",
+        ["eligibility", "criteria", "opening", "savings", "account"],
+    ),
+    (
+        "eligibility savings account AU Bank",
+        ["eligibility", "savings", "account"],
+    ),
+])
+def test_postgresql_tokenizer_removes_english_filler_and_brand_terms(
+    query: str, expected: list[str],
+) -> None:
+    assert _postgresql_query_terms(query) == expected
+
+
+def test_postgresql_tokenizer_preserves_short_product_query() -> None:
+    assert _postgresql_query_terms("savings account") == ["savings", "account"]
+
+
+def test_postgresql_tokenizer_preserves_hindi_and_mixed_script_terms() -> None:
+    assert _postgresql_query_terms("क्या savings account के लिए") == [
+        "क्या", "savings", "account", "के", "लिए",
+    ]
+
+
+@pytest.mark.parametrize("query", ["", "the and with AU Bank"])
+def test_postgresql_tokenizer_returns_no_terms_for_empty_or_stopword_only(query: str) -> None:
+    assert _postgresql_query_terms(query) == []
+
+
 def test_postgresql_search_binds_complete_hindi_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -470,18 +505,25 @@ class _DeterministicChatProvider:
                 }],
             }
         else:
-            evidence_id = next(
-                item["evidence_id"]
+            claim = payload["claims"][0]
+            evidence_id = claim["cited_evidence_ids"][0]
+            sentence_index = next(
+                candidate["sentence_index"]
                 for item in payload["evidence"]
-                if item["cited_for_claim"]
+                if item["evidence_id"] == evidence_id
+                for candidate in item["sentence_candidates"]
             )
-            response = {
+            response = {"assessments": [{
+                "claim_id": claim["claim_id"],
                 "status": "supported",
                 "explanation": "Deterministic synthetic test assessment.",
                 "supporting_evidence_ids": [evidence_id],
                 "contradicting_evidence_ids": [],
-                "supporting_quotes": [],
-            }
+                "supporting_quotes": [{
+                    "evidence_id": evidence_id,
+                    "sentence_index": sentence_index,
+                }],
+            }]}
         return GenerationResult(
             text=json.dumps(response),
             model="synthetic-postgresql-test-provider",

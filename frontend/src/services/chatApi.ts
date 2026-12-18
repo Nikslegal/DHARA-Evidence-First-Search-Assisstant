@@ -18,6 +18,10 @@ type ApiChatResponse = {
 };
 
 const apiBase = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/$/, "");
+const configuredTimeout = Number(import.meta.env.VITE_CHAT_TIMEOUT_MS ?? 300000);
+const requestTimeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout >= 1000
+  ? configuredTimeout
+  : 300000;
 const endpoint = "/api/v1/chat";
 
 export interface FaqResponse { items: FaqItem[]; demo: boolean }
@@ -121,17 +125,20 @@ export function mapChatResponse(payload: unknown, query: string): AssistantReply
 }
 
 /** Translate the frontend-only conversation state into the backend's strict request schema. */
-export async function requestAnswer(request: ChatRequest): Promise<AssistantReply> {
+export async function requestAnswer(request: ChatRequest, signal?: AbortSignal): Promise<AssistantReply> {
   if (!apiBase) throw new ApiConfigurationError();
+  const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
   const response = await fetch(`${apiBase}${endpoint}`, {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify({
       query: request.message,
       requested_language: requestedLanguage(request.message),
-      max_output_tokens: 512,
+      max_output_tokens: 2048,
     }),
-    signal: AbortSignal.timeout(30000),
+    // Allow time for sequential generation and verification calls to local Ollama.
+    // Keep the timeout abort so stalled requests still terminate.
+    signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
   });
   if (!response.ok) throw new Error(`Chat API returned HTTP ${response.status}.`);
 

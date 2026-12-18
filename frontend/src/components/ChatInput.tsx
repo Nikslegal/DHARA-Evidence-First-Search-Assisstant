@@ -27,9 +27,10 @@ interface ChatInputProps {
   disabled: boolean;
   focusSignal: number;
   onSend: (message: string) => void;
+  onCancel: () => void;
 }
 
-export function ChatInput({ language, disabled, focusSignal, onSend }: ChatInputProps) {
+export function ChatInput({ language, disabled, focusSignal, onSend, onCancel }: ChatInputProps) {
   const text = copy[language];
   const voiceText = text;
   const fieldId = useId();
@@ -186,6 +187,11 @@ export function ChatInput({ language, disabled, focusSignal, onSend }: ChatInput
           </button>
           {listening ? (
             <button type="button" className={styles.voiceCancel} aria-label={text.voiceCancel} disabled={disabled} onClick={cancelVoice}>
+              <IconClose className={styles.icon} />
+            </button>
+          ) : null}
+          {disabled ? (
+            <button type="button" className={styles.voiceCancel} aria-label={text.cancelRequest} onClick={onCancel}>
               <IconClose className={styles.icon} />
             </button>
           ) : null}

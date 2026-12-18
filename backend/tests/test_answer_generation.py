@@ -14,6 +14,7 @@ import app.generation.engine as generation_engine
 from app.generation.engine import (
     AnswerProviderError,
     InvalidAnswerOutputError,
+    _SYSTEM_PROMPT,
     generate_answer,
 )
 from app.llm.provider import (
@@ -141,6 +142,90 @@ def test_generates_english_hindi_and_hinglish_with_backend_citations(
     assert response.claims[0].support_status == "not_assessed"
     assert response.support_status == "not_assessed"
     assert len(provider.requests) == 1
+
+
+def test_answer_preserves_word_boundaries_punctuation_and_claim_paragraphs() -> None:
+    bundle = _bundle(_retrieved())
+    evidence_id = bundle.evidence[0].evidence_id
+    claim_texts = (
+        "Savings Account under condition X remains available.",
+        "Applicants must declare that they meet criterion Y.",
+    )
+    provider = FakeProvider(_draft(claims=[
+        {"claim_id": f"c{index}", "text": text, "evidence_ids": [evidence_id]}
+        for index, text in enumerate(claim_texts, start=1)
+    ]))
+
+    response = asyncio.run(generate_answer(
+        AnswerRequest(query="What does the excerpt say?"),
+        bundle,
+        provider=provider,
+    ))
+
+    assert tuple(claim.text for claim in response.claims) == claim_texts
+    assert response.answer == "\n".join(claim_texts)
+    assert response.answer.endswith("criterion Y.")
+    prompt = " ".join(provider.requests[0].messages[0].content.split())
+    assert "Use standard spaces between every adjacent word" in prompt
+    assert "Preserve appropriate punctuation and sentence boundaries" in prompt
+    assert "separate paragraph in the assembled answer" in prompt
+
+
+def test_scoped_answer_uses_relevant_evidence_and_keeps_its_citation() -> None:
+    relevant = _retrieved(
+        11, text="Eligibility: applicants must meet criterion X and provide document Y.",
+        content_hash="b" * 64,
+    )
+    unrelated = _retrieved(
+        12, text="Inactive accounts may require reactivation. Family Banking Royale details.",
+        content_hash="c" * 64,
+    )
+    bundle = _bundle(relevant, unrelated)
+    relevant_item = bundle.evidence[0]
+    provider = FakeProvider(_draft(claims=[{
+        "claim_id": "c1",
+        "text": "Applicants must meet criterion X and provide document Y.",
+        "evidence_ids": [relevant_item.evidence_id],
+    }]))
+
+    response = asyncio.run(generate_answer(
+        AnswerRequest(query="What are the eligibility criteria and required documents?"),
+        bundle,
+        provider=provider,
+    ))
+
+    assert response.status == "answered"
+    assert response.claims[0].evidence_ids == (relevant_item.evidence_id,)
+    assert response.citations == (relevant_item.citation,)
+    prompt = provider.requests[0].messages[0].content
+    assert "Ignore unrelated excerpts" in prompt
+    assert "strictly within the requested topic and scope" in prompt
+
+
+def test_insufficient_relevant_evidence_abstains_instead_of_using_unrelated_facts() -> None:
+    bundle = _bundle(_retrieved(
+        11, text="Inactive accounts may require reactivation.", content_hash="d" * 64,
+    ))
+    provider = FakeProvider(_draft(
+        status="abstained", reason="insufficient_evidence", claims=[],
+    ))
+
+    response = asyncio.run(generate_answer(
+        AnswerRequest(query="What are the eligibility criteria for opening an account?"),
+        bundle,
+        provider=provider,
+    ))
+
+    assert response.status == "abstained"
+    assert response.claims == ()
+    assert response.citations == ()
+
+
+def test_generation_prompt_requires_relevance_and_preserves_evidence_citations() -> None:
+    normalized = " ".join(_SYSTEM_PROMPT.split())
+    assert "Use only evidence that directly answers the user's question" in normalized
+    assert "Include a factual claim only when directly relevant evidence supports it" in normalized
+    assert "Every included claim must retain its supplied evidence ID" in normalized
 
 
 def test_auto_language_uses_model_language_for_generated_answer() -> None:

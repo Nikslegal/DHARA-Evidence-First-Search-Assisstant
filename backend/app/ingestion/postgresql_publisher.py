@@ -82,6 +82,13 @@ def _utc_datetime(value: object) -> object:
     return value.astimezone(timezone.utc)
 
 
+def _postgres_safe_value(value: object) -> object:
+    """Remove characters PostgreSQL text columns cannot store from copied values."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    return value
+
+
 def _column_values(
     entity: CrawlUrlState | CrawledDocument | DocumentPage | DocumentChunk,
     *,
@@ -91,7 +98,7 @@ def _column_values(
     if isinstance(entity, DocumentChunk):
         excluded_names = set(excluded_names) | {"search_vector", "embedding_vector"}
     return {
-        column.key: _utc_datetime(getattr(entity, column.key))
+        column.key: _postgres_safe_value(_utc_datetime(getattr(entity, column.key)))
         for column in type(entity).__table__.columns
         if column.key not in excluded_names
     }
@@ -160,7 +167,7 @@ def _sync_pages(
     summary: PublishSummary,
 ) -> None:
     source_pages = [
-        (page.page_number, page.text)
+        (page.page_number, _postgres_safe_value(page.text))
         for page in sorted(source_document.pages, key=lambda item: item.page_number)
     ]
     target_pages = [

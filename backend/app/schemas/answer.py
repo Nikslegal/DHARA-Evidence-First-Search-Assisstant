@@ -33,7 +33,7 @@ class AnswerRequest(BaseModel):
 
     query: StrictStr = Field(min_length=1, max_length=4000)
     requested_language: AnswerLanguage = "auto"
-    max_output_tokens: int = Field(default=512, ge=1, le=2048)
+    max_output_tokens: int = Field(default=2048, ge=1, le=2048)
 
     @field_validator("query")
     @classmethod

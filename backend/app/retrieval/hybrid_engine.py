@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 from typing import Callable
 
@@ -26,6 +27,7 @@ from app.schemas.retrieval import (
 LexicalRetrievedChunk = BM25RetrievedChunk | PostgreSQLLexicalRetrievedChunk
 LexicalRetriever = Callable[..., list[LexicalRetrievedChunk]]
 VectorRetriever = Callable[..., list[VectorRetrievedChunk]]
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -65,6 +67,8 @@ def search_chunks_hybrid(
     *,
     top_k: int = 5,
     rrf_k: int = 60,
+    max_chunks_per_document: int = 2,
+    candidate_pool_multiplier: int = 4,
     db_path: Path | str | None = None,
     database: DatabaseRuntime | None = None,
     bm25_retriever: LexicalRetriever | None = None,
@@ -82,6 +86,10 @@ def search_chunks_hybrid(
         raise ValueError("top_k must be a positive integer")
     if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1:
         raise ValueError("rrf_k must be a positive integer")
+    if isinstance(max_chunks_per_document, bool) or not isinstance(max_chunks_per_document, int) or max_chunks_per_document < 1:
+        raise ValueError("max_chunks_per_document must be a positive integer")
+    if isinstance(candidate_pool_multiplier, bool) or not isinstance(candidate_pool_multiplier, int) or candidate_pool_multiplier < 1:
+        raise ValueError("candidate_pool_multiplier must be a positive integer")
     _validate_embedder_configuration(embedder)
     if not query.strip():
         return []
@@ -107,7 +115,9 @@ def search_chunks_hybrid(
     )
 
     try:
-        lexical_kwargs = {"top_k": top_k}
+        # A bounded over-fetch gives document diversification room to fill top_k.
+        candidate_top_k = min(top_k * candidate_pool_multiplier, 1000)
+        lexical_kwargs = {"top_k": candidate_top_k}
         if resolved_db_path is not None:
             lexical_kwargs["db_path"] = resolved_db_path
         if database is not None:
@@ -118,7 +128,7 @@ def search_chunks_hybrid(
 
     try:
         vector_kwargs = {
-            "top_k": top_k,
+            "top_k": candidate_top_k,
             "embedder": embedder,
         }
         if resolved_db_path is not None:
@@ -127,6 +137,7 @@ def search_chunks_hybrid(
             vector_kwargs["database"] = database
         vector_results = vector_search(query, **vector_kwargs)
     except Exception as exc:
+        logger.exception("Hybrid vector retrieval failed; retriever=Vector")
         raise HybridRetrievalError("Vector") from exc
 
     combined: dict[int, _FusionEntry] = {}
@@ -196,4 +207,19 @@ def search_chunks_hybrid(
             result.chunk_id,
         )
     )
-    return ranked[:top_k]
+    selected: list[HybridRetrievedChunk] = []
+    document_counts: dict[tuple[str, object], int] = {}
+    canonical_counts: dict[str, int] = {}
+    for result in ranked:
+        canonical = result.canonical_url.strip() if result.canonical_url else ""
+        key = ("canonical", canonical) if canonical else ("document", result.document_id)
+        count = document_counts.get(key, 0)
+        if count >= max_chunks_per_document:
+            continue
+        # Canonical URL joins duplicate source records; document ID remains primary
+        # for records without a canonical URL.
+        document_counts[key] = count + 1
+        selected.append(result)
+        if len(selected) == top_k:
+            break
+    return selected

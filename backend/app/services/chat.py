@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+import re
+import time
 from collections.abc import Awaitable, Callable
 
 from app.evidence.engine import build_evidence_bundle
@@ -19,6 +22,8 @@ from app.schemas.retrieval import HybridRetrievedChunk
 from app.schemas.verification import VerificationResult
 from app.verification.engine import verify_answer_claims
 
+logger = logging.getLogger(__name__)
+
 
 HybridRetriever = Callable[..., list[HybridRetrievedChunk]]
 MetadataLoader = Callable[..., dict[int, SourceMetadata]]
@@ -26,6 +31,115 @@ EvidenceBuilder = Callable[..., EvidenceBundle]
 AnswerGenerator = Callable[..., Awaitable[AnswerResponse]]
 AnswerVerifier = Callable[..., Awaitable[VerificationResult]]
 ProviderFactory = Callable[[], LLMProvider]
+
+_QUERY_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_QUERY_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "for", "from", "how",
+    "in", "is", "of", "on", "or", "the", "to", "what", "which", "with",
+    "au", "bank",
+})
+_GENERIC_PRODUCT_TERMS = frozenset({"account", "accounts", "bank", "savings", "opening", "open"})
+_CAMPAIGN_CONTEXT_TERMS = frozenset({
+    "campaign", "campaigns", "reward", "rewards", "promotion", "promotional",
+})
+_CAMPAIGN_IDENTITY_GENERIC_TERMS = frozenset({
+    "au", "small", "finance", "bank", "royale", "campaign", "campaigns",
+    "reward", "rewards", "promotion", "promotional", "eligibility",
+    "eligible", "criteria", "criterion", "account", "accounts", "benefit",
+    "benefits", "terms", "conditions", "tnc",
+})
+_ELIGIBILITY_INTENT_TERMS = frozenset({
+    "eligible", "eligibility", "criteria", "criterion", "qualification",
+    "qualifications",
+})
+
+
+def _relevant_evidence_bundle(query: str, bundle: EvidenceBundle) -> EvidenceBundle:
+    """Keep evidence with query overlap and focus-term relevance."""
+    query_terms = {
+        token.casefold() for token in _QUERY_TOKEN_RE.findall(query)
+        if len(token) > 1 and token.casefold() not in _QUERY_STOPWORDS
+    }
+    query_focus_terms = query_terms - _GENERIC_PRODUCT_TERMS
+    query_requests_eligibility = bool(query_terms & _ELIGIBILITY_INTENT_TERMS)
+
+    def campaign_source_terms(item) -> tuple[bool, set[str]]:
+        title_terms = {
+            token.casefold() for token in _QUERY_TOKEN_RE.findall(item.title or "")
+        }
+        url = item.citation.url.casefold()
+        source_is_campaign = (
+            "/campaign/" in url
+            or bool(title_terms & {"campaign", "campaigns", "reward", "rewards"})
+        )
+        identity = title_terms - _CAMPAIGN_IDENTITY_GENERIC_TERMS
+        if not identity and "/campaign/" in url:
+            path_tokens = set(_QUERY_TOKEN_RE.findall(url.split("/campaign/", 1)[1]))
+            identity = path_tokens - _CAMPAIGN_IDENTITY_GENERIC_TERMS
+        return source_is_campaign, identity
+
+    campaign_sources = [
+        (item, *campaign_source_terms(item)) for item in bundle.evidence
+    ]
+    query_campaign_terms = query_terms - _CAMPAIGN_IDENTITY_GENERIC_TERMS
+    matching_campaigns = {
+        item.citation.citation_id
+        for item, is_campaign_source, identity in campaign_sources
+        if is_campaign_source
+        and identity
+        and len(identity & query_campaign_terms) >= min(2, len(identity))
+    }
+    query_requests_campaign = bool(query_terms & _CAMPAIGN_CONTEXT_TERMS) or bool(
+        matching_campaigns
+    )
+    retained = []
+    for item, is_campaign_source, _identity in campaign_sources:
+        source_context = " ".join((item.title or "", item.citation.url, item.category))
+        context_terms = {
+            token.casefold() for token in _QUERY_TOKEN_RE.findall(source_context)
+        }
+        item_terms = {
+            token.casefold() for token in _QUERY_TOKEN_RE.findall(item.text)
+        } | context_terms
+        campaign_specific = is_campaign_source or bool(
+            item_terms & _CAMPAIGN_CONTEXT_TERMS
+        )
+        overlap = len(query_terms & item_terms) / len(query_terms) if query_terms else 0.0
+        focus_overlap = (
+            len(query_focus_terms & item_terms) / len(query_focus_terms)
+            if query_focus_terms else 1.0
+        )
+        eligibility_match = (
+            query_requests_eligibility
+            and bool(item_terms & _ELIGIBILITY_INTENT_TERMS)
+            and bool(item_terms & (query_terms & _GENERIC_PRODUCT_TERMS))
+        )
+        # Retrieval rank identifies candidates only. Vector similarity cannot
+        # bypass the same topical relevance checks used for lexical candidates.
+        exact_campaign_match = item.citation.citation_id in matching_campaigns
+        campaign_allowed = (
+            exact_campaign_match if query_requests_campaign else not campaign_specific
+        )
+        if (
+            campaign_allowed
+            and (
+                eligibility_match
+                or (overlap >= 0.5 and focus_overlap >= 0.5)
+            )
+        ):
+            retained.append(item)
+    if len(retained) == len(bundle.evidence):
+        return bundle
+    retained_citations = {item.citation.citation_id for item in retained}
+    return bundle.model_copy(update={
+        "status": "prepared" if retained else "no_retrieval_results",
+        "abstention_reason": None if retained else "no_evidence",
+        "evidence": tuple(retained),
+        "citations": tuple(
+            citation for citation in bundle.citations
+            if citation.citation_id in retained_citations
+        ),
+    })
 
 
 class ChatOrchestrationError(RuntimeError):
@@ -82,6 +196,17 @@ class ChatService:
 
     async def handle_chat(self, request: AnswerRequest) -> ChatResponse:
         """Orchestrate a single request without blocking the async event loop."""
+        request_started = time.perf_counter()
+        try:
+            return await self._handle_chat(request)
+        finally:
+            logger.info(
+                "chat_stage=total_request duration_ms=%.3f",
+                (time.perf_counter() - request_started) * 1000,
+            )
+
+    async def _handle_chat(self, request: AnswerRequest) -> ChatResponse:
+        """Run chat stages; the public wrapper records total duration."""
         if not isinstance(request, AnswerRequest):
             raise TypeError("request must be an AnswerRequest")
 
@@ -95,19 +220,41 @@ class ChatService:
                 "Chat requests require a supported database backend."
             )
 
-        chunks = await asyncio.to_thread(
-            self._retriever,
-            request.query,
-            top_k=self._top_k,
-            database=database,
-        )
+        stage_started = time.perf_counter()
+        try:
+            chunks = await asyncio.to_thread(
+                self._retriever,
+                request.query,
+                top_k=self._top_k,
+                database=database,
+            )
+        finally:
+            logger.info(
+                "chat_stage=retrieval duration_ms=%.3f",
+                (time.perf_counter() - stage_started) * 1000,
+            )
         document_ids = tuple(dict.fromkeys(chunk.document_id for chunk in chunks))
-        source_metadata = await asyncio.to_thread(
-            self._metadata_loader,
-            document_ids,
-            database=database,
-        )
-        evidence = self._evidence_builder(chunks, source_metadata=source_metadata)
+        stage_started = time.perf_counter()
+        try:
+            source_metadata = await asyncio.to_thread(
+                self._metadata_loader,
+                document_ids,
+                database=database,
+            )
+        finally:
+            logger.info(
+                "chat_stage=metadata_loading duration_ms=%.3f",
+                (time.perf_counter() - stage_started) * 1000,
+            )
+        stage_started = time.perf_counter()
+        try:
+            evidence = self._evidence_builder(chunks, source_metadata=source_metadata)
+            evidence = _relevant_evidence_bundle(request.query, evidence)
+        finally:
+            logger.info(
+                "chat_stage=evidence_preparation duration_ms=%.3f",
+                (time.perf_counter() - stage_started) * 1000,
+            )
 
         try:
             provider = self._provider_factory()

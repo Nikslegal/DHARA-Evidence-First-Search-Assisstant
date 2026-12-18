@@ -31,6 +31,7 @@ from app.database.session import (  # noqa: E402
 )
 from app.ingestion.postgresql_publisher import (  # noqa: E402
     EXPECTED_ALEMBIC_REVISION,
+    _column_values,
     _publish_sqlite_to_database,
     _validate_postgresql_target,
     publish_sqlite_to_postgresql,
@@ -76,6 +77,22 @@ def databases(
 
 def _unit_vector() -> list[float]:
     return [1.0, *([0.0] * (EXPECTED_DIMENSION - 1))]
+
+
+def test_column_values_removes_nul_from_text_without_changing_content_hash(
+    databases: tuple[Path, DatabaseRuntime, DatabaseRuntime],
+) -> None:
+    _, source, _ = databases
+    document_id = _create_source_document(source)
+    with source.transaction() as session:
+        document = session.get(CrawledDocument, document_id)
+        assert document is not None
+        original_hash = document.content_sha256
+        document.extracted_text = "before\x00after"
+        values = _column_values(document)
+
+    assert values["extracted_text"] == "beforeafter"
+    assert values["content_sha256"] == original_hash
 
 
 def _create_source_document(
@@ -274,6 +291,24 @@ def test_publish_is_idempotent_and_remaps_document_ids(
     assert second.chunks_unchanged == 1
     assert [chunk.id for chunk in second_chunks] == chunk_ids
     assert [page.id for page in second_pages] == page_ids
+
+
+def test_page_text_with_nul_is_sanitized_when_published(
+    databases: tuple[Path, DatabaseRuntime, DatabaseRuntime],
+) -> None:
+    source_path, source, target = databases
+    document_id = _create_source_document(source, pages=[(1, "before\x00after")])
+
+    _publish(source_path, target)
+
+    _, _, _, published_pages = _read_published(target)
+    assert [(page.page_number, page.text) for page in published_pages] == [(1, "beforeafter")]
+    with source.session() as session:
+        source_page = session.scalar(
+            select(DocumentPage).where(DocumentPage.document_id == document_id)
+        )
+        assert source_page is not None
+        assert source_page.text == "before\x00after"
 
 
 def test_changed_document_reconciles_pages_and_chunks_by_source_index(

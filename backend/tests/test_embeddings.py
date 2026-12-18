@@ -11,6 +11,8 @@ from app.retrieval.embeddings import (
     EmbeddingModelError,
     LocalMultilingualEmbedder,
 )
+from app.retrieval.database import resolve_repository_path
+from app.core.config import get_settings
 
 
 class FakeBackend:
@@ -82,8 +84,57 @@ def test_empty_inputs_do_not_load_backend() -> None:
 def test_missing_local_model_has_actionable_error(tmp_path: Path) -> None:
     embedder = LocalMultilingualEmbedder(tmp_path / "absent-model")
 
-    with pytest.raises(EmbeddingModelError, match="Local embedding model not found"):
+    with pytest.raises(EmbeddingModelError, match="Download intfloat/multilingual-e5-small"):
         embedder.embed_query("fixture query")
+
+
+def test_invalid_model_directory_is_rejected_safely(tmp_path: Path) -> None:
+    invalid_path = tmp_path / "not-a-directory"
+    invalid_path.write_text("not model data", encoding="utf-8")
+    embedder = LocalMultilingualEmbedder(invalid_path)
+
+    with pytest.raises(
+        EmbeddingModelError,
+        match="Local embedding model directory not found",
+    ):
+        embedder.embed_query("fixture query")
+
+
+def test_valid_local_model_directory_loads_and_returns_finite_384_vector(
+    tmp_path: Path,
+) -> None:
+    model_path = tmp_path / "local-model"
+    model_path.mkdir()
+    backend = FakeBackend()
+    loaded_paths: list[Path] = []
+
+    def load_local_backend(path: Path) -> FakeBackend:
+        loaded_paths.append(path)
+        return backend
+
+    embedder = LocalMultilingualEmbedder(
+        model_path,
+        backend_factory=load_local_backend,
+    )
+
+    vector = embedder.embed_query("fixture query")
+
+    assert loaded_paths == [model_path]
+    assert vector is not None
+    assert len(vector) == 384
+    assert all(np.isfinite(component) for component in vector)
+
+
+def test_installed_local_e5_model_loads_and_embeds_query() -> None:
+    model_path = resolve_repository_path(get_settings().embedding_model_path)
+    if not model_path.is_dir():
+        pytest.skip("local E5 model is not installed")
+
+    vector = LocalMultilingualEmbedder(model_path).embed_query("fixture query")
+
+    assert vector is not None
+    assert len(vector) == 384
+    assert all(np.isfinite(component) for component in vector)
 
 
 def test_model_loading_failure_is_reported_without_fallback(tmp_path: Path) -> None:

@@ -19,7 +19,7 @@ function readTheme(): ThemeMode {
 export function ChatPage() {
   const {
     language, setLanguage, conversations, activeId, activeMessages, category, setCategory,
-    sending, sendMessage, startNewConversation, selectConversation,
+    sending, sendMessage, cancelRequest, startNewConversation, selectConversation,
   } = useChat();
   const text = copy[language];
   const [focusSignal, setFocusSignal] = useState(0);
@@ -79,6 +79,7 @@ export function ChatPage() {
             disabled={sending}
             focusSignal={focusSignal}
             onSend={(message) => { void sendMessage(message, category); }}
+            onCancel={cancelRequest}
           />
         </section>
       </main>

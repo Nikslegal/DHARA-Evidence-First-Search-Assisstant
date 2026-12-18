@@ -20,6 +20,14 @@ from app.schemas.retrieval import (
 
 
 _WORD_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+# Limited to high-frequency English function words and generic AU Bank brand
+# tokens. Product and intent terms (for example, eligibility and savings) remain.
+_POSTGRESQL_ENGLISH_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+    "has", "have", "how", "i", "in", "is", "it", "of", "on", "or",
+    "that", "the", "this", "to", "what", "when", "where", "which",
+    "who", "why", "with", "you", "your", "au", "bank",
+})
 _FTS_TABLE = "document_chunks_fts"
 _FTS_INSERT_TRIGGER = "document_chunks_fts_insert"
 _FTS_UPDATE_TRIGGER = "document_chunks_fts_update"
@@ -58,6 +66,10 @@ def _postgresql_query_terms(query: str) -> list[str]:
         else:
             finish_term()
     finish_term()
+    # Filter only when every token is ASCII English; mixed-script queries keep
+    # their original token set so English stopwords cannot alter multilingual input.
+    if terms and all(term.isascii() and term.isalpha() for term in terms):
+        terms = [term for term in terms if term.casefold() not in _POSTGRESQL_ENGLISH_STOPWORDS]
     return list(dict.fromkeys(terms))
 
 

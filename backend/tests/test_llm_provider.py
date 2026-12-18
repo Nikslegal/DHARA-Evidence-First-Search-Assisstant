@@ -23,6 +23,7 @@ from app.llm import (
     LocalModelUnavailableError,
     OllamaChatProvider,
 )
+from app.verification.engine import _assessment_output_schema
 
 
 def _request() -> GenerationRequest:
@@ -52,6 +53,7 @@ def test_successful_mocked_ollama_response_and_request_shape() -> None:
                 "model": "test-model",
                 "message": {"role": "assistant", "content": "Synthetic answer."},
                 "done": True,
+                "done_reason": "stop",
                 "prompt_eval_count": 21,
                 "eval_count": 4,
             },
@@ -74,6 +76,7 @@ def test_successful_mocked_ollama_response_and_request_shape() -> None:
         prompt_tokens=21,
         completion_tokens=4,
         done=True,
+        done_reason="stop",
     )
     assert seen[0].method == "POST"
     assert str(seen[0].url) == "http://localhost:11434/api/chat"
@@ -89,6 +92,41 @@ def test_successful_mocked_ollama_response_and_request_shape() -> None:
         "top_p": 0.85,
         "num_predict": 128,
     }
+
+
+def test_ollama_passes_json_schema_object_unchanged_in_format() -> None:
+    seen: list[httpx.Request] = []
+    schema = _assessment_output_schema()
+    assessment_schema = schema["properties"]["a"]["items"]
+    quote_schema = assessment_schema["properties"]["q"]["items"]
+    assert "$defs" not in schema
+    assert quote_schema["type"] == "object"
+    assert quote_schema["properties"]["e"]["type"] == "string"
+    assert quote_schema["properties"]["n"]["type"] == "integer"
+    assert quote_schema["required"] == ["e", "n"]
+    assert quote_schema["additionalProperties"] is False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={
+            "model": "test-model",
+            "message": {"role": "assistant", "content": "{}"},
+            "done": True,
+        })
+
+    async def run() -> None:
+        async with _client(respond) as client:
+            provider = OllamaChatProvider(
+                base_url="http://localhost:11434",
+                model="test-model",
+                client=client,
+            )
+            await provider.generate(_request().model_copy(update={"format": schema}))
+
+    asyncio.run(run())
+    sent_format = json.loads(seen[0].content)["format"]
+    assert isinstance(sent_format, dict)
+    assert sent_format == schema
 
 
 def test_connection_failure_maps_to_typed_error() -> None:

@@ -111,3 +111,4 @@ class IndexingSummary(BaseModel):
     chunks_created: int
     chunks_deleted: int
     total_chunks_in_db: int
+    documents_excluded: int = 0

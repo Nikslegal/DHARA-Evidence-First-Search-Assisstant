@@ -8,13 +8,16 @@ from pathlib import Path
 import sys
 
 import pymupdf
+import pytest
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.extraction import html_extractor  # noqa: E402
 from app.extraction.html_extractor import extract_html_content  # noqa: E402
 from app.extraction.pdf_extractor import extract_pdf_content  # noqa: E402
+from app.schemas.crawl import ExtractedContent  # noqa: E402
 
 HTML_FIXTURE = b"""<!DOCTYPE html>
 <html lang="en">
@@ -65,6 +68,101 @@ MINIMAL_HTML_FIXTURE = b"""<!DOCTYPE html>
 </body>
 </html>
 """
+
+NAVIGATION_HEAVY_HOMEPAGE_FIXTURE = b"""<!DOCTYPE html>
+<html><head><title>Services</title></head><body>
+  <nav>
+    <a>Accounts</a><a>Cards</a><a>Loans</a><a>Deposits</a>
+    <a>Support</a><a>Offers</a><a>Login</a><a>Locations</a>
+  </nav>
+  <main>
+    <h1>Explore our services</h1>
+    <section>
+      <h2>Savings account</h2>
+      <p>This section explains account features, eligibility information, and
+      the documents a customer should review before choosing an account.</p>
+    </section>
+    <section>
+      <h2>Term deposits</h2>
+      <p>Read the product details, available options, terms, and disclosures
+      before making a deposit decision.</p>
+    </section>
+  </main>
+  <footer>Repeated footer navigation and site links</footer>
+</body></html>
+"""
+
+TRAFILATURA_PREFERRED_FIXTURE = b"""<!DOCTYPE html>
+<html><head><title>Detailed guide</title></head><body>
+  <main>
+    <p>This concise guide explains the service requirements and important terms.</p>
+    <a>More</a><a>Details</a><a>Learn more</a><a>Continue</a>
+  </main>
+</body></html>
+"""
+
+CHROME_AND_DUPLICATE_PROMO_FIXTURE = b"""<!DOCTYPE html>
+<html><head><title>Services</title></head><body>
+  <header><a href="/login">Login</a><nav><a>Accounts</a><a>Cards</a></nav></header>
+  <main>
+    <div class="desktop-menu">
+      <a>Accounts</a><a>Cards</a><a>Loans</a><a>Deposits</a>
+    </div>
+    <div class="mobile-menu">
+      <a>Accounts</a><a>Cards</a><a>Loans</a><a>Deposits</a>
+    </div>
+    <section class="top-searches">
+      <h2>TOP SEARCHES</h2><a>Login</a><a>Account balance</a><a>Branch locator</a>
+    </section>
+    <div hidden><p>Hidden duplicated menu content.</p></div>
+    <section class="product-card">
+      <h2>Everyday savings account</h2>
+      <p>Published rates are listed in the official schedule. Eligibility details
+      explain customer requirements and documents to review.</p>
+      <a class="cta" href="/savings">Know More</a>
+      <button>Apply Now</button>
+    </section>
+    <section class="product-card">
+      <h2>Everyday savings account</h2>
+      <p>Published rates are listed in the official schedule. Eligibility details
+      explain customer requirements and documents to review.</p>
+      <a class="cta" href="/savings">Know More</a>
+      <button>Apply Now</button>
+    </section>
+    <section class="product-card">
+      <h2>Everyday savings account</h2>
+      <p>In this section, read account notices and service details for a different context.</p>
+      <a class="cta" href="/account-details">Learn More</a>
+    </section>
+  </main>
+  <footer>Footer links and repeated product labels</footer>
+</body></html>
+"""
+
+REPEATED_AU_0101_NAV_FIXTURE = b"""<!DOCTYPE html>
+<html><body><main>
+  <div class="utility-links"><a href="/netbanking">AU 0101 NetBanking</a>
+    <a href="/corporate">Corporate NetBanking</a>
+    <a href="/business">AU 0101 Business NetBanking</a>
+    <a href="/forex">Forex Card</a></div>
+  <div class="utility-links"><a href="/netbanking">AU 0101 NetBanking</a>
+    <a href="/corporate">Corporate NetBanking</a>
+    <a href="/business">AU 0101 Business NetBanking</a>
+    <a href="/forex">Forex Card</a></div>
+  <div class="utility-links"><a href="/netbanking">AU 0101 NetBanking</a>
+    <a href="/corporate">Corporate NetBanking</a>
+    <a href="/business">AU 0101 Business NetBanking</a>
+    <a href="/forex">Forex Card</a></div>
+  <section><h2>Savings account</h2><p>Customers can review account features,
+    applicable rates, eligibility requirements, and important disclosures.</p></section>
+</main></body></html>"""
+
+STANDALONE_CTA_FIXTURE = b"""<!DOCTYPE html><html><body><main>
+  <p>Closed on 26 January.</p>
+  <a href="/account">Know More</a><span>Learn More</span>
+  <button>Book Now</button><div class="cta">Apply Now</div>
+  <a href="/car-loan">Learn More Car Loan</a>
+</main></body></html>"""
 
 
 def _build_sample_pdf_bytes() -> bytes:
@@ -149,6 +247,236 @@ def test_extract_html_uses_beautifulsoup_fallback_for_short_pages() -> None:
 
     assert "Branch Holiday Notice" in result.extracted_text
     assert "Closed on 26 January." in result.extracted_text
+
+
+def test_short_notice_survives_when_trafilatura_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _extract_with_trafilatura_candidate(
+        MINIMAL_HTML_FIXTURE,
+        monkeypatch,
+        None,
+    )
+
+    assert result.extracted_text == "Branch Holiday Notice\nClosed on 26 January."
+    assert result.extractor_used == "beautifulsoup_fallback"
+
+
+def _extract_with_trafilatura_candidate(
+    html_bytes: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    candidate: str | None,
+) -> ExtractedContent:
+    monkeypatch.setattr(
+        html_extractor.trafilatura,
+        "extract",
+        lambda *_args, **_kwargs: candidate,
+    )
+    return extract_html_content(
+        html_bytes,
+        source_url="https://fixture.invalid/page",
+        final_url="https://fixture.invalid/page",
+        category="html",
+        content_type="text/html",
+        content_sha256=hashlib.sha256(html_bytes).hexdigest(),
+        fetched_at=datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_navigation_heavy_homepage_prefers_substantive_main_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _extract_with_trafilatura_candidate(
+        NAVIGATION_HEAVY_HOMEPAGE_FIXTURE,
+        monkeypatch,
+        "Accounts\nCards\nLoans\nDeposits\nSupport\nOffers",
+    )
+
+    assert result.extractor_used == "beautifulsoup_fallback"
+    assert "account features, eligibility information" in result.extracted_text
+    assert "available options, terms, and disclosures" in result.extracted_text
+    assert "Repeated footer navigation" not in result.extracted_text
+    assert result.headings[1].text == "Savings account"
+
+
+def test_short_nonempty_trafilatura_candidate_is_compared_with_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _extract_with_trafilatura_candidate(
+        HTML_FIXTURE,
+        monkeypatch,
+        "A short promotional snippet with very little detail.",
+    )
+
+    assert result.extractor_used == "beautifulsoup_fallback"
+    assert "Eligibility Criteria" in result.extracted_text
+    assert result.canonical_url == (
+        "https://fixture.invalid/personal-banking/savings-account/digital-savings-account"
+    )
+    assert result.content_sha256 == hashlib.sha256(HTML_FIXTURE).hexdigest()
+    assert result.discovered_pdf_urls[0] == (
+        "https://fixture.invalid/docs/digital-savings-mitc.pdf"
+    )
+
+
+def test_fallback_removes_repeated_chrome_but_keeps_distinct_product_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _extract_with_trafilatura_candidate(
+        CHROME_AND_DUPLICATE_PROMO_FIXTURE,
+        monkeypatch,
+        None,
+    )
+    text = result.extracted_text
+
+    assert "TOP SEARCHES" not in text
+    assert "Account balance" not in text
+    assert "Branch locator" not in text
+    assert "Login" not in text
+    assert "Cards" not in text
+    assert "Deposits" not in text
+    assert "Footer links" not in text
+    assert "Hidden duplicated menu content" not in text
+    assert "Know More" not in text
+    assert "Apply Now" not in text
+    assert "Learn More" not in text
+    assert "Published rates are listed in the official schedule." in text
+    assert "Eligibility details" in text
+    assert "account notices and service details" in text
+    # The exact duplicate promo card is suppressed; same product name with a
+    # different description/context remains.
+    assert text.count("Everyday savings account") == 2
+
+
+def test_repeated_au_0101_global_navigation_is_removed_but_products_remain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _extract_with_trafilatura_candidate(
+        REPEATED_AU_0101_NAV_FIXTURE,
+        monkeypatch,
+        None,
+    )
+
+    for utility_link in (
+        "AU 0101 NetBanking",
+        "Corporate NetBanking",
+        "AU 0101 Business NetBanking",
+        "Forex Card",
+    ):
+        assert utility_link not in result.extracted_text
+    assert "Savings account" in result.extracted_text
+    assert "applicable rates, eligibility requirements" in result.extracted_text
+
+
+def test_standalone_cta_labels_are_removed_and_useful_short_text_remains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _extract_with_trafilatura_candidate(
+        STANDALONE_CTA_FIXTURE,
+        monkeypatch,
+        None,
+    )
+
+    for cta in ("Know More", "Learn More", "Book Now", "Apply Now"):
+        assert cta not in result.extracted_text
+    assert "Closed on 26 January." in result.extracted_text
+    assert "Car Loan" in result.extracted_text
+
+
+@pytest.mark.parametrize(
+    ("html_bytes", "trafilatura_candidate", "expected_extractor"),
+    [
+        (HTML_FIXTURE, None, "beautifulsoup_fallback"),
+        (
+            TRAFILATURA_PREFERRED_FIXTURE,
+            "A detailed guide explains the service requirements and important terms for customers.",
+            "trafilatura",
+        ),
+        (b"<html><body><main><h1>Title</h1></main></body></html>", None, "none"),
+    ],
+)
+def test_empty_or_lower_quality_candidates_are_handled(
+    monkeypatch: pytest.MonkeyPatch,
+    html_bytes: bytes,
+    trafilatura_candidate: str | None,
+    expected_extractor: str,
+) -> None:
+    result = _extract_with_trafilatura_candidate(
+        html_bytes,
+        monkeypatch,
+        trafilatura_candidate,
+    )
+
+    assert result.extractor_used == expected_extractor
+    if expected_extractor == "none":
+        assert result.extracted_text == ""
+        assert result.word_count == 0
+        assert [heading.text for heading in result.headings] == ["Title"]
+
+
+def test_navigation_only_html_has_no_body_but_retains_headings_and_pdf_links(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    html_bytes = b"""<html><head>
+      <link rel="canonical" href="https://fixture.invalid/canonical">
+    </head><body>
+      <nav><a>Accounts</a><a>Cards</a><a>Loans</a></nav>
+      <main>
+        <h1>Products</h1><h2>Accounts</h2>
+        <a href="/docs/terms.pdf">Terms PDF</a>
+      </main>
+    </body></html>"""
+    result = _extract_with_trafilatura_candidate(
+        html_bytes,
+        monkeypatch,
+        "Accounts\nCards\nLoans\nTerms PDF",
+    )
+
+    assert result.extracted_text == ""
+    assert result.extractor_used == "none"
+    assert [heading.text for heading in result.headings] == ["Products", "Accounts"]
+    assert result.canonical_url == "https://fixture.invalid/canonical"
+    assert result.discovered_pdf_urls == ["https://fixture.invalid/docs/terms.pdf"]
+
+
+def test_flattened_navigation_text_is_not_accepted_as_body_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    html_bytes = b"""<html><body>
+      <nav><a>Accounts</a><a>Credit cards</a><a>Personal loans</a>
+      <a>Term deposits</a><a>Customer support</a></nav>
+      <main><h1>Products</h1></main>
+    </body></html>"""
+    result = _extract_with_trafilatura_candidate(
+        html_bytes,
+        monkeypatch,
+        "Accounts Credit cards Personal loans Term deposits Customer support",
+    )
+
+    assert result.extracted_text == ""
+    assert result.extractor_used == "none"
+    assert [heading.text for heading in result.headings] == ["Products"]
+
+
+def test_trafilatura_wins_when_beautifulsoup_only_adds_link_fragments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate = (
+        "This concise guide explains the service requirements and important terms."
+    )
+    result = _extract_with_trafilatura_candidate(
+        TRAFILATURA_PREFERRED_FIXTURE,
+        monkeypatch,
+        candidate,
+    )
+
+    assert len(result.extracted_text) < len(
+        html_extractor._beautifulsoup_fallback_text(
+            TRAFILATURA_PREFERRED_FIXTURE.decode()
+        )
+    )
+    assert result.extracted_text == candidate
+    assert result.extractor_used == "trafilatura"
 
 
 def test_extract_pdf_preserves_page_numbers_and_metadata() -> None:

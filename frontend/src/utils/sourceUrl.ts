@@ -10,7 +10,7 @@ export function approvedAuBankSourceUrl(raw: string): string | null {
   try {
     const parsed = new URL(raw);
     const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    const hostAllowed = approvedHostRoots.some((root) => hostname === root || hostname.endsWith(`.${root}`));
+    const hostAllowed = approvedHostRoots.some((root) => hostname === root);
     if (
       parsed.protocol !== "https:" ||
       !hostAllowed ||

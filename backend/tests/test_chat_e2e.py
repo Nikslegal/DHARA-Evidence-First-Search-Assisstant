@@ -79,18 +79,27 @@ class DeterministicProvider:
                 }],
             }
         else:
-            evidence_id = next(
-                item["evidence_id"] for item in payload["evidence"]
-                if item["cited_for_claim"]
-            )
             supported = self.claim_text == SUPPORTED_CLAIM
-            response = {
-                "status": "supported" if supported else "insufficient",
-                "explanation": "Deterministic synthetic test assessment.",
-                "supporting_evidence_ids": [evidence_id] if supported else [],
-                "contradicting_evidence_ids": [],
-                "supporting_quotes": [],
-            }
+            response = {"assessments": []}
+            for claim in payload["claims"]:
+                evidence_id = claim["cited_evidence_ids"][0]
+                sentence_index = next(
+                    candidate["sentence_index"]
+                    for item in payload["evidence"]
+                    if item["evidence_id"] == evidence_id
+                    for candidate in item["sentence_candidates"]
+                )
+                response["assessments"].append({
+                    "claim_id": claim["claim_id"],
+                    "status": "supported" if supported else "insufficient",
+                    "explanation": "Deterministic synthetic test assessment.",
+                    "supporting_evidence_ids": [evidence_id] if supported else [],
+                    "contradicting_evidence_ids": [],
+                    "supporting_quotes": ([{
+                        "evidence_id": evidence_id,
+                        "sentence_index": sentence_index,
+                    }] if supported else []),
+                })
         return GenerationResult(text=json.dumps(response), model="synthetic-test-provider")
 
 
@@ -248,7 +257,7 @@ def test_fastapi_chat_route_uses_isolated_service_and_serializes_real_response(
     composed_service,
 ) -> None:
     service, db_path, _provider = composed_service
-    app = create_app(settings=Settings(_env_file=None), chat_service=service)
+    app = create_app(settings=Settings(_env_file=None, database_url=None), chat_service=service)
     with TestClient(app) as client:
         response = client.post("/api/v1/chat", json={
             "query": "Is the sample service available?",

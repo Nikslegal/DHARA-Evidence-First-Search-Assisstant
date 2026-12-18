@@ -7,6 +7,7 @@ import csv
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -199,6 +200,48 @@ _ACCESS_BLOCK_REASONS = {
     "http_403",
     "http_401",
 }
+
+_SOFT_404_TEXT_PATTERNS = (
+    re.compile(
+        r"\b(?:the )?requested page (?:does not exist|doesn't exist|no longer exists|"
+        r"could not be found|was not found)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bthe page (?:you are looking for|you requested) "
+        r"(?:does not exist|doesn't exist|no longer exists|could not be found|was not found)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:we could not find|we couldn't find|we cannot find|we can't find) "
+        r"(?:the )?(?:requested )?page\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _soft_404_reason(
+    extracted: ExtractedContent,
+    *,
+    requested_url: str | None = None,
+    final_url: str | None = None,
+) -> str | None:
+    """Return a narrow soft-404 reason for unmistakable HTML not-found pages."""
+    homepage = "https://www.au.bank.in/"
+    if requested_url is not None and final_url is not None:
+        requested = normalize_url(requested_url)
+        final = normalize_url(final_url)
+        if requested != homepage and final == homepage:
+            return "soft_404:redirected_to_homepage"
+
+    normalized_title = " ".join((extracted.title or "").casefold().split())
+    if normalized_title == "404":
+        return "soft_404:title_404"
+
+    body_text = " ".join(extracted.extracted_text.split())
+    if any(pattern.search(body_text) for pattern in _SOFT_404_TEXT_PATTERNS):
+        return "soft_404:not_found_message"
+    return None
 
 
 def _enqueue_discovered_pdfs(
@@ -441,6 +484,7 @@ def run_crawl_pipeline(
                     else:
                         content_type = fetch_res.content_type or "text/html"
                         try:
+                            is_html_response = False
                             if _is_pdf_response(fetch_res.final_url, content_type, fetch_res.content_bytes):
                                 extracted = extract_pdf_content(
                                     fetch_res.content_bytes,
@@ -451,6 +495,7 @@ def run_crawl_pipeline(
                                     fetched_at=fetch_res.fetched_at,
                                 )
                             elif "html" in content_type.lower() or "xhtml" in content_type.lower() or not content_type:
+                                is_html_response = True
                                 extracted = extract_html_content(
                                     fetch_res.content_bytes,
                                     source_url=url_state.normalized_url,
@@ -463,6 +508,40 @@ def run_crawl_pipeline(
                             else:
                                 url_state.status = "skipped"
                                 url_state.status_reason = f"unsupported_content_type:{content_type}"
+                                checkpoint.skipped_count += 1
+                                checkpoint.processed_count += 1
+                                continue
+
+                            soft_404_reason = (
+                                _soft_404_reason(
+                                    extracted,
+                                    requested_url=url_state.normalized_url,
+                                    final_url=fetch_res.final_url,
+                                )
+                                if is_html_response
+                                else None
+                            )
+                            if soft_404_reason is not None:
+                                # A prior crawl may have stored this URL before its
+                                # response became a soft-404. Remove that document
+                                # and its dependent pages/chunks so indexing cannot
+                                # continue to publish it as evidence.
+                                existing_doc = session.scalar(
+                                    select(CrawledDocument).where(
+                                        CrawledDocument.normalized_url
+                                        == url_state.normalized_url
+                                    )
+                                )
+                                if existing_doc is not None:
+                                    session.delete(existing_doc)
+                                url_state.status = "skipped"
+                                url_state.status_reason = soft_404_reason
+                                url_state.canonical_url = extracted.canonical_url
+                                url_state.content_sha256 = fetch_res.content_sha256
+                                url_state.etag = fetch_res.etag
+                                url_state.last_modified_header = (
+                                    fetch_res.last_modified_header
+                                )
                                 checkpoint.skipped_count += 1
                                 checkpoint.processed_count += 1
                                 continue

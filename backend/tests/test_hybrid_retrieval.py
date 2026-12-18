@@ -18,14 +18,14 @@ from app.schemas.retrieval import (
 from app.retrieval.vector_engine import QueryEmbedder
 
 
-def _base_fields(chunk_id: int, text: str | None = None) -> dict:
+def _base_fields(chunk_id: int, text: str | None = None, document_id: int = 17, canonical_url: str = "https://fixture.invalid/canonical-hybrid") -> dict:
     return {
         "chunk_id": chunk_id,
-        "document_id": 17,
+        "document_id": document_id,
         "chunk_index": chunk_id,
         "text": text or f"Synthetic fixture chunk {chunk_id}",
         "source_url": "https://fixture.invalid/hybrid",
-        "canonical_url": "https://fixture.invalid/canonical-hybrid",
+        "canonical_url": canonical_url,
         "title": "Synthetic hybrid fixture",
         "category": "html",
         "section_heading": "Fixture heading",
@@ -35,12 +35,12 @@ def _base_fields(chunk_id: int, text: str | None = None) -> dict:
     }
 
 
-def _bm25(chunk_id: int, score: float, text: str | None = None) -> BM25RetrievedChunk:
-    return BM25RetrievedChunk(**_base_fields(chunk_id, text), bm25_score=score)
+def _bm25(chunk_id: int, score: float, text: str | None = None, document_id: int = 17, canonical_url: str = "https://fixture.invalid/canonical-hybrid") -> BM25RetrievedChunk:
+    return BM25RetrievedChunk(**_base_fields(chunk_id, text, document_id, canonical_url), bm25_score=score)
 
 
-def _vector(chunk_id: int, score: float, text: str | None = None) -> VectorRetrievedChunk:
-    return VectorRetrievedChunk(**_base_fields(chunk_id, text), similarity_score=score)
+def _vector(chunk_id: int, score: float, text: str | None = None, document_id: int = 17, canonical_url: str = "https://fixture.invalid/canonical-hybrid") -> VectorRetrievedChunk:
+    return VectorRetrievedChunk(**_base_fields(chunk_id, text, document_id, canonical_url), similarity_score=score)
 
 
 class FakeEmbedder:
@@ -66,8 +66,14 @@ def test_rrf_combines_both_lists_and_keeps_original_scores_and_provenance(
 ) -> None:
     db_path = tmp_path / "hybrid.db"
     sqlite3.connect(db_path).close()
-    bm25 = FakeRetriever([_bm25(10, -0.75), _bm25(20, -0.31)])
-    vector = FakeRetriever([_vector(20, 0.91), _vector(30, 0.72)])
+    bm25 = FakeRetriever([
+        _bm25(10, -0.75, document_id=10, canonical_url="https://fixture.invalid/canonical-10"),
+        _bm25(20, -0.31, document_id=20, canonical_url="https://fixture.invalid/canonical-20"),
+    ])
+    vector = FakeRetriever([
+        _vector(20, 0.91, document_id=20, canonical_url="https://fixture.invalid/canonical-20"),
+        _vector(30, 0.72, document_id=30, canonical_url="https://fixture.invalid/canonical-30"),
+    ])
 
     results = search_chunks_hybrid(
         "synthetic fixture query",
@@ -91,9 +97,9 @@ def test_rrf_combines_both_lists_and_keeps_original_scores_and_provenance(
     assert results[2].bm25_score is None and results[2].vector_score == 0.72
     assert results[2].rrf_score == pytest.approx(1 / 12)
     assert results[0].text == "Synthetic fixture chunk 20"
-    assert results[0].document_id == 17
+    assert results[0].document_id == 20
     assert results[0].source_url == "https://fixture.invalid/hybrid"
-    assert results[0].canonical_url == "https://fixture.invalid/canonical-hybrid"
+    assert results[0].canonical_url == "https://fixture.invalid/canonical-20"
     assert results[0].title == "Synthetic hybrid fixture"
     assert results[0].category == "html"
     assert results[0].section_heading == "Fixture heading"
@@ -145,8 +151,42 @@ def test_hybrid_retrieval_applies_final_top_k_and_passes_candidate_limit() -> No
     )
 
     assert len(results) == 2
-    assert bm25.calls[0][1]["top_k"] == 2
-    assert vector.calls[0][1]["top_k"] == 2
+    assert bm25.calls[0][1]["top_k"] == 8
+    assert vector.calls[0][1]["top_k"] == 8
+
+
+def test_document_diversity_caps_results_and_fills_top_k_in_rrf_order() -> None:
+    bm25 = FakeRetriever([
+        _bm25(1, -0.1, document_id=1, canonical_url="https://x/1"),
+        _bm25(2, -0.2, document_id=1, canonical_url="https://x/1"),
+        _bm25(3, -0.3, document_id=1, canonical_url="https://x/1"),
+        _bm25(4, -0.4, document_id=2, canonical_url="https://x/2"),
+        _bm25(5, -0.5, document_id=3, canonical_url="https://x/3"),
+    ])
+    vector = FakeRetriever()
+    results = search_chunks_hybrid("query", top_k=4, max_chunks_per_document=2,
+                                   bm25_retriever=bm25, vector_retriever=vector)
+    assert [r.chunk_id for r in results] == [1, 2, 4, 5]
+    assert [r.rrf_score for r in results] == sorted((r.rrf_score for r in results), reverse=True)
+    assert len(results) == 4
+
+
+def test_document_diversity_merges_duplicate_canonical_urls_and_limit_one() -> None:
+    bm25 = FakeRetriever([
+        _bm25(1, -0.1, document_id=1, canonical_url="https://x/shared"),
+        _bm25(2, -0.2, document_id=2, canonical_url="https://x/shared"),
+        _bm25(3, -0.3, document_id=3, canonical_url="https://x/other"),
+    ])
+    results = search_chunks_hybrid("query", top_k=3, max_chunks_per_document=1,
+                                   bm25_retriever=bm25, vector_retriever=FakeRetriever())
+    assert [r.chunk_id for r in results] == [1, 3]
+
+
+def test_document_diversity_returns_fewer_only_when_candidates_are_insufficient() -> None:
+    results = search_chunks_hybrid("query", top_k=3,
+        bm25_retriever=FakeRetriever([_bm25(1, -0.1, document_id=1), _bm25(2, -0.2, document_id=1)]),
+        vector_retriever=FakeRetriever())
+    assert [r.chunk_id for r in results] == [1, 2]
 
 
 def test_empty_query_returns_empty_after_argument_validation() -> None:
@@ -203,7 +243,7 @@ def test_hybrid_retrieval_rejects_non_string_query() -> None:
         search_chunks_hybrid(None)  # type: ignore[arg-type]
 
 
-def test_retriever_failures_are_attributed_and_chained() -> None:
+def test_retriever_failures_are_attributed_chained_and_vector_is_logged(caplog) -> None:
     bm25_failure = RuntimeError("synthetic BM25 failure")
     with pytest.raises(HybridRetrievalError, match="BM25 retrieval failed") as exc_info:
         search_chunks_hybrid("query", bm25_retriever=FakeRetriever(error=bm25_failure))
@@ -219,6 +259,7 @@ def test_retriever_failures_are_attributed_and_chained() -> None:
         )
     assert exc_info.value.retriever == "Vector"
     assert exc_info.value.__cause__ is vector_failure
+    assert "retriever=Vector" in caplog.text
 
 
 def test_both_retrievers_receive_the_same_resolved_absolute_database_path(

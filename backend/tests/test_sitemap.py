@@ -15,7 +15,11 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.crawler.robots import evaluate_url_against_robots, parse_robots_txt  # noqa: E402
+from app.crawler.robots import (  # noqa: E402
+    evaluate_url_against_robots,
+    fetch_robots_txt,
+    parse_robots_txt,
+)
 from app.crawler.sitemap import (  # noqa: E402
     classify_url,
     decompress_if_gzip,
@@ -137,6 +141,26 @@ SITEMAP_EXTRA_XML = """<?xml version="1.0" encoding="UTF-8"?>
   </url>
 </urlset>
 """
+
+
+@respx.mock
+def test_robots_redirect_to_unapproved_host_is_blocked() -> None:
+    allowed = "https://www.au.bank.in/robots.txt"
+    blocked = "https://127.0.0.1/private-robots.txt"
+    respx.get(allowed).mock(
+        return_value=httpx.Response(
+            302,
+            headers={"location": blocked},
+            request=httpx.Request("GET", allowed),
+        )
+    )
+    document = fetch_robots_txt(
+        allowed,
+        user_agent="DHARA-test",
+        allowed_hosts={"www.au.bank.in", "au.bank.in"},
+    )
+    assert document.error == "redirect_blocked"
+    assert document.final_url == blocked
 
 
 def test_parse_robots_groups_sitemaps_and_rules() -> None:
@@ -339,8 +363,10 @@ def test_sitemap_redirect_to_unapproved_host_is_not_followed() -> None:
 
     report = discover_sitemaps(allowed_hosts={"www.au.bank.in"}, request_delay_seconds=0.0)
     assert external.call_count == 0
-    assert report.sitemaps_processed[0].kind == "error"
-    assert "sitemap_redirect_blocked" in (report.sitemaps_processed[0].error or "")
+    assert report.sitemaps_processed == []
+    assert report.skipped_sitemaps[0]["reason"] == (
+        "sitemap_redirect_blocked:out_of_scope_domain"
+    )
 
 
 @respx.mock
@@ -384,7 +410,11 @@ def test_excluded_inventory_rejects_external_redirect(tmp_path: Path) -> None:
         return_value=httpx.Response(302, headers={"location": "https://attacker.invalid/help"})
     )
     external = respx.get("https://attacker.invalid/help").mock(return_value=httpx.Response(200))
-    reviews = review_excluded_inventory_urls(inventory, request_delay_seconds=0.0)
+    reviews = review_excluded_inventory_urls(
+        inventory,
+        request_delay_seconds=0.0,
+        allowed_hosts={"www.au.bank.in"},
+    )
     assert external.call_count == 0
     assert reviews[0].final_decision == "exclude"
     assert reviews[0].decision_reason == "unsafe_redirect_blocked"
@@ -548,7 +578,11 @@ def test_exclusion_review_promotes_verified_public_and_keeps_uncertain_excluded(
         return_value=httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="Just a moment...")
     )
 
-    reviews = review_excluded_inventory_urls(inv_csv, request_delay_seconds=0.0)
+    reviews = review_excluded_inventory_urls(
+        inv_csv,
+        request_delay_seconds=0.0,
+        allowed_hosts={"www.au.bank.in"},
+    )
     assert len(reviews) == 4
     by_url = {r.url: r for r in reviews}
     assert by_url["https://www.au.bank.in/sample-homepage"].final_decision == "exclude"

@@ -369,7 +369,8 @@ def test_conflicting_sources_are_flagged_and_claim_is_removed() -> None:
     first, second = bundle.evidence
     answer = _answer(bundle, ("c1", "The rate is 5.", (0, 1)))
     verifier = FakeVerifier(_assessment(
-        "insufficient", (first.evidence_id,), (second.evidence_id,),
+        "supported", (first.evidence_id,), (second.evidence_id,),
+        supporting_quotes=[_selection(first.evidence_id)],
     ))
     result = _run(answer, bundle, verifier)
     assert result.status == "abstained"

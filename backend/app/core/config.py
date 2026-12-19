@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     crawler_user_agent: str = "DHARA-EvidenceBot/0.1 (+https://www.au.bank.in/)"
     crawler_allowed_hosts: tuple[str, ...] = ("www.au.bank.in", "au.bank.in")
     crawler_timeout_seconds: float = 20.0
+    crawler_max_response_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
     crawler_request_delay_seconds: float = 0.75
     crawler_max_sitemaps: int = 250
     crawler_max_sitemap_depth: int = 10
@@ -46,6 +47,12 @@ class Settings(BaseSettings):
     llm_ollama_timeout_seconds: float = 120.0
     llm_answer_temperature: float = Field(default=0.1, ge=0.0, le=2.0)
     llm_answer_top_p: float = Field(default=0.9, gt=0.0, le=1.0)
+
+    admin_bearer_token: str | None = None
+    refresh_interval_hours: float = 24.0
+    refresh_publish_enabled: bool = False
+    refresh_max_retries: int = 2
+    chat_rate_limit_per_minute: int = 30
 
     @field_validator("api_cors_origins")
     @classmethod
@@ -94,6 +101,11 @@ class Settings(BaseSettings):
                 raise ValueError("DATABASE_URL is required in production")
             if self.database_url.lower().startswith("sqlite"):
                 raise ValueError("SQLite DATABASE_URL is not supported in production")
+            if any(
+                urlsplit(origin).scheme.lower() != "https"
+                for origin in self.api_cors_origins
+            ):
+                raise ValueError("HTTPS API_CORS_ORIGINS are required in production")
         return self
 
 

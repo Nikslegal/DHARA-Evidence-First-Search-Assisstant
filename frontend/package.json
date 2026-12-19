@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build --configLoader runner",
     "preview": "vite preview",
-    "test": "node scripts/run-tests.mjs"
+    "test": "node scripts/run-tests.mjs && node --test src/services/speechRecognition.test.mjs src/services/answerLanguage.test.mjs src/utils/hashNavigation.test.mjs src/admin/adminPresentation.test.mjs src/admin/refreshWorkflow.test.mjs"
   },
   "dependencies": {
     "react": "^19.0.0",

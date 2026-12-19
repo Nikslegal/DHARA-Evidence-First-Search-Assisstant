@@ -80,7 +80,7 @@ class DeterministicProvider:
             }
         else:
             supported = self.claim_text == SUPPORTED_CLAIM
-            response = {"assessments": []}
+            response = {"a": []}
             for claim in payload["claims"]:
                 evidence_id = claim["cited_evidence_ids"][0]
                 sentence_index = next(
@@ -89,16 +89,11 @@ class DeterministicProvider:
                     if item["evidence_id"] == evidence_id
                     for candidate in item["sentence_candidates"]
                 )
-                response["assessments"].append({
-                    "claim_id": claim["claim_id"],
-                    "status": "supported" if supported else "insufficient",
-                    "explanation": "Deterministic synthetic test assessment.",
-                    "supporting_evidence_ids": [evidence_id] if supported else [],
-                    "contradicting_evidence_ids": [],
-                    "supporting_quotes": ([{
-                        "evidence_id": evidence_id,
-                        "sentence_index": sentence_index,
-                    }] if supported else []),
+                response["a"].append({
+                    "c": claim["claim_id"],
+                    "s": "s" if supported else "i",
+                    "x": [],
+                    "q": ([{"e": evidence_id, "n": sentence_index}] if supported else []),
                 })
         return GenerationResult(text=json.dumps(response), model="synthetic-test-provider")
 

@@ -3,8 +3,7 @@ import { ChatInput } from "../components/ChatInput";
 import { ChatWindow } from "../components/ChatWindow";
 import { Header, type ThemeMode } from "../components/Header";
 import { IconClose } from "../components/Icons";
-import { copy } from "../content/copy";
-import { categoryLabel, faqLabel } from "../content/copy";
+import { categoryLabel, copy, faqLabel } from "../content/copy";
 import { useChat } from "../hooks/useChat";
 import styles from "./ChatPage.module.css";
 
@@ -20,6 +19,8 @@ export function ChatPage() {
   const {
     language, setLanguage, conversations, activeId, activeMessages, category, setCategory,
     sending, sendMessage, cancelRequest, startNewConversation, selectConversation,
+    answerLanguage, setAnswerLanguage,
+    apiError,
   } = useChat();
   const text = copy[language];
   const [focusSignal, setFocusSignal] = useState(0);
@@ -74,8 +75,11 @@ export function ChatPage() {
             onCategoryChange={setCategory}
             onSuggest={handleFaq}
           />
+          {apiError ? <p className={styles.apiError} role="alert">{text.connectionError}</p> : null}
           <ChatInput
             language={language}
+            answerLanguage={answerLanguage}
+            onAnswerLanguageChange={setAnswerLanguage}
             disabled={sending}
             focusSignal={focusSignal}
             onSend={(message) => { void sendMessage(message, category); }}

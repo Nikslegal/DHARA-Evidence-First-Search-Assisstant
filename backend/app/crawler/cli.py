@@ -106,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         limit=args.limit,
         batch_size=args.batch_size,
         timeout_seconds=settings.crawler_timeout_seconds,
+        max_response_bytes=settings.crawler_max_response_bytes,
         request_delay_seconds=args.delay,
         max_retries=settings.crawler_max_retries,
         backoff_base_seconds=settings.crawler_backoff_base_seconds,

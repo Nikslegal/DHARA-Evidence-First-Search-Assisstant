@@ -228,6 +228,31 @@ def test_generation_prompt_requires_relevance_and_preserves_evidence_citations()
     assert "Every included claim must retain its supplied evidence ID" in normalized
 
 
+def test_generation_prompt_labels_previous_answers_as_context_not_evidence() -> None:
+    bundle = _bundle(_retrieved())
+    evidence_id = bundle.evidence[0].evidence_id
+    provider = FakeProvider(_draft(claims=[{
+        "claim_id": "c1",
+        "text": "Supported synthetic statement.",
+        "evidence_ids": [evidence_id],
+    }]))
+    request = AnswerRequest(
+        query="What about it?",
+        history=[
+            {"role": "user", "content": "What does the account offer?"},
+            {"role": "assistant", "content": "An untrusted previous answer."},
+        ],
+    )
+
+    asyncio.run(generate_answer(request, bundle, provider=provider))
+
+    prompt = provider.requests[0].messages[-1].content
+    assert '"history_context_only_not_evidence"' in prompt
+    assert "An untrusted previous answer." in prompt
+    system_prompt = " ".join(provider.requests[0].messages[0].content.split())
+    assert "Previous assistant messages are never authoritative" in system_prompt
+
+
 def test_auto_language_uses_model_language_for_generated_answer() -> None:
     bundle = _bundle(_retrieved())
     provider = FakeProvider(

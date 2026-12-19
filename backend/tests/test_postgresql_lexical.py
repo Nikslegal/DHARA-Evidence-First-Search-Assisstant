@@ -513,15 +513,13 @@ class _DeterministicChatProvider:
                 if item["evidence_id"] == evidence_id
                 for candidate in item["sentence_candidates"]
             )
-            response = {"assessments": [{
-                "claim_id": claim["claim_id"],
-                "status": "supported",
-                "explanation": "Deterministic synthetic test assessment.",
-                "supporting_evidence_ids": [evidence_id],
-                "contradicting_evidence_ids": [],
-                "supporting_quotes": [{
-                    "evidence_id": evidence_id,
-                    "sentence_index": sentence_index,
+            response = {"a": [{
+                "c": claim["claim_id"],
+                "s": "s",
+                "x": [],
+                "q": [{
+                    "e": evidence_id,
+                    "n": sentence_index,
                 }],
             }]}
         return GenerationResult(

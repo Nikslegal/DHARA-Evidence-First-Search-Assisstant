@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { copy } from "../content/copy";
-import { faqLabel } from "../content/copy";
+import { copy, faqLabel } from "../content/copy";
 import type { CategoryId, FaqItem, Language, Message } from "../types/chat";
 import { categories, demoFaqs } from "../content/faqs";
 import { requestFaqs } from "../services/chatApi";

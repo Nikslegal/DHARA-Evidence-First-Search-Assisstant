@@ -8,12 +8,13 @@ guessing.
 
 ## Project status and data availability
 
-**PostgreSQL hybrid chat retrieval and source-metadata loading are integrated
-and tested.** The API's `ChatService` uses PostgreSQL lexical and vector
-retrieval, loads metadata through the same PostgreSQL runtime, prepares
-provenance-checked evidence, and runs answer generation and claim verification.
-Synthetic PostgreSQL integration tests exercise this path, including empty
-retrieval abstention.
+**PostgreSQL hybrid chat retrieval and source-metadata loading are implemented.**
+The API's `ChatService` uses PostgreSQL lexical and vector retrieval, loads
+metadata through the same PostgreSQL runtime, prepares provenance-checked
+evidence, and runs answer generation and claim verification. The repository
+includes opt-in synthetic PostgreSQL integration tests for this path, including
+empty-retrieval abstention. Their presence does not mean they have been run
+against PostgreSQL in every checkout; they require a dedicated test database.
 
 Crawler and indexer persistence remain SQLite-based. An explicit,
 transactional publishing command transfers crawl state, documents, PDF pages,
@@ -61,7 +62,11 @@ text-search configuration is not a Hindi linguistic analyzer.
 
 Prerequisites: the repository-root Python virtual environment (`.venv`),
 Node.js/npm for the frontend, Docker for PostgreSQL, and a locally available
-Ollama service/model for chat generation.
+Ollama service/model for chat generation. The configured E5 embedding model
+must also already exist at `EMBEDDING_MODEL_PATH`; model loading is local-only
+and the application does not download it. The quick start still needs a
+separate model setup procedure for Ollama and E5 before chat generation and
+retrieval can work.
 
 1. From the repository root, create a local environment file if needed:
 

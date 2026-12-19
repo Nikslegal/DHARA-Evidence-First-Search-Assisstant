@@ -15,6 +15,7 @@ from app.schemas.evidence import Citation
 
 
 AnswerLanguage = Literal["auto", "english", "hindi", "hinglish"]
+ConversationRole = Literal["user", "assistant"]
 ResolvedLanguage = Literal["english", "hindi", "hinglish"]
 AnswerStatus = Literal["answered", "abstained"]
 AnswerAbstentionReason = Literal[
@@ -26,6 +27,22 @@ AnswerAbstentionReason = Literal[
 ClaimSupportStatus = Literal["not_assessed"]
 
 
+class ConversationMessage(BaseModel):
+    """One bounded conversational turn supplied only as context."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    role: ConversationRole
+    content: StrictStr = Field(min_length=1, max_length=2000)
+
+    @field_validator("content")
+    @classmethod
+    def content_must_contain_non_whitespace(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("history content must contain non-whitespace text")
+        return value
+
+
 class AnswerRequest(BaseModel):
     """User question and language preference supplied to the generation engine."""
 
@@ -34,6 +51,7 @@ class AnswerRequest(BaseModel):
     query: StrictStr = Field(min_length=1, max_length=4000)
     requested_language: AnswerLanguage = "auto"
     max_output_tokens: int = Field(default=2048, ge=1, le=2048)
+    history: tuple[ConversationMessage, ...] = Field(default=(), max_length=6)
 
     @field_validator("query")
     @classmethod

@@ -22,10 +22,79 @@ from app.services.chat import (
     ChatOrchestrationError,
     ChatService,
     _relevant_evidence_bundle,
+    resolve_retrieval_query,
 )
 
 
 STAMP = datetime(2025, 1, 2, tzinfo=UTC)
+
+
+def test_genuine_follow_up_uses_recent_user_questions_and_preserves_latest_query() -> None:
+    query = "  What about the same for cards?  "
+    request = AnswerRequest(
+        query=query,
+        history=[
+            {"role": "user", "content": "What are savings account fees?"},
+            {"role": "assistant", "content": "Untrusted assistant statement."},
+            {"role": "user", "content": "What are debit card fees?"},
+            {"role": "user", "content": "Which account fees are waived?"},
+        ],
+    )
+
+    resolved = resolve_retrieval_query(request)
+
+    assert resolved == (
+        "What are debit card fees? Which account fees are waived?" + " " + query
+    )
+    assert resolved.endswith(query)
+    assert "Untrusted assistant statement." not in resolved
+    assert "What are savings account fees?" not in resolved
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "What is the current interest rate?",
+        "Does it support online banking?",
+        "What is this product's annual fee?",
+        "Compare savings accounts and debit cards.",
+    ],
+)
+def test_standalone_question_does_not_inherit_conversation_context(query: str) -> None:
+    request = AnswerRequest(
+        query=query,
+        history=[{"role": "user", "content": "Tell me about savings accounts."}],
+    )
+
+    assert resolve_retrieval_query(request) == query
+
+
+def test_assistant_history_alone_never_becomes_retrieval_context() -> None:
+    query = "What about those?"
+    request = AnswerRequest(
+        query=query,
+        history=[{"role": "assistant", "content": "Untrusted prior answer."}],
+    )
+
+    assert resolve_retrieval_query(request) == query
+
+
+def test_service_retrieves_genuine_follow_up_with_recent_user_context() -> None:
+    retrieval_queries: list[str] = []
+
+    def retriever(query: str, **_kwargs):
+        retrieval_queries.append(query)
+        return []
+
+    asyncio.run(_service(retriever=retriever).handle_chat(AnswerRequest(
+        query="How about debit cards?",
+        history=[
+            {"role": "user", "content": "What are account fees?"},
+            {"role": "assistant", "content": "Untrusted assistant statement."},
+        ],
+    )))
+
+    assert retrieval_queries == ["What are account fees? How about debit cards?"]
 
 
 def _chunk(
@@ -387,17 +456,12 @@ class FakeProvider:
                 )
                 supported = claim["claim_id"] == "c1"
                 assessments.append({
-                    "claim_id": claim["claim_id"],
-                    "status": "supported" if supported else "insufficient",
-                    "explanation": "Synthetic assessment.",
-                    "supporting_evidence_ids": [evidence_id] if supported else [],
-                    "contradicting_evidence_ids": [],
-                    "supporting_quotes": ([{
-                        "evidence_id": evidence_id,
-                        "sentence_index": sentence_index,
-                    }] if supported else []),
+                    "c": claim["claim_id"],
+                    "s": "s" if supported else "i",
+                    "x": [],
+                    "q": ([{"e": evidence_id, "n": sentence_index}] if supported else []),
                 })
-            output = {"assessments": assessments}
+            output = {"a": assessments}
         return GenerationResult(text=json.dumps(output), model="fake")
 
     async def aclose(self) -> None:
@@ -469,7 +533,21 @@ def test_successful_orchestration_returns_verified_answer_and_provenance(caplog)
         record.getMessage() for record in caplog.records
         if record.getMessage().startswith("chat_stage=")
     ]
-    assert {line.split()[0] for line in stage_logs} == {
+    stages = {line.split()[0] for line in stage_logs}
+    assert {
+        "chat_stage=retrieval",
+        "chat_stage=metadata_loading",
+        "chat_stage=evidence_preparation",
+        "chat_stage=answer_generation_provider",
+        "chat_stage=batch_verification_provider",
+        "chat_stage=total_request",
+    } <= stages
+    assert {
+        "chat_stage=answer_generation_response",
+        "chat_stage=batch_verification_request",
+        "chat_stage=batch_verifier_response",
+    } <= stages
+    timed_stages = {
         "chat_stage=retrieval",
         "chat_stage=metadata_loading",
         "chat_stage=evidence_preparation",
@@ -477,7 +555,11 @@ def test_successful_orchestration_returns_verified_answer_and_provenance(caplog)
         "chat_stage=batch_verification_provider",
         "chat_stage=total_request",
     }
-    assert all("duration_ms=" in line for line in stage_logs)
+    assert all(
+        "duration_ms=" in line
+        for line in stage_logs
+        if line.split()[0] in timed_stages
+    )
     assert all("sample service" not in line for line in stage_logs)
 
 

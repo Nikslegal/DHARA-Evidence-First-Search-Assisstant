@@ -1,7 +1,6 @@
 import { categories } from "../content/faqs";
-import type { CategoryId } from "../types/chat";
-import type { Language } from "../types/chat";
 import { copy } from "../content/copy";
+import type { CategoryId, Language } from "../types/chat";
 import styles from "./CategorySelector.module.css";
 
 interface CategorySelectorProps {

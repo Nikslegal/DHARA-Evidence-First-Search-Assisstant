@@ -1,7 +1,12 @@
 export type Language = "en" | "hi";
+export type AnswerLanguage = "auto" | "english" | "hindi" | "hinglish";
+export type SpeechLocale = "en-IN" | "hi-IN";
 export type CategoryId = "all" | "accounts" | "loans" | "cards" | "digital" | "wealth" | "help" | "insights";
 
-/** A retrieved citation. Retrieval alone does not establish that a claim is verified. */
+export type AnswerState = "answer" | "abstention" | "error";
+export type VerificationOutcome = "verified" | "partial" | "abstained" | "verification_failed";
+
+/** A retrieved citation with provenance; retrieval alone does not verify a claim. */
 export interface Citation {
   citationId: string;
   documentId: number;
@@ -10,6 +15,18 @@ export interface Citation {
   url: string;
   verified?: boolean;
 }
+
+/** Citation display data used by the teammate chat UI. */
+export interface CitationEvidence {
+  citationId: string;
+  title?: string;
+  url: string;
+  excerpts: string[];
+}
+
+/** A citation rendered in chat carries provenance and its matched evidence excerpts. */
+export type ChatCitation = Citation & CitationEvidence;
+
 /** Legacy-shaped sample item used only by the isolated demo provider. */
 export interface Evidence {
   status: "sample";
@@ -19,8 +36,6 @@ export interface Evidence {
   url?: string;
 }
 
-export type AnswerState = "answer" | "abstention" | "error";
-
 export interface Message {
   id: string;
   role: "user" | "assistant";
@@ -28,11 +43,12 @@ export interface Message {
   createdAt: string;
   demo?: boolean;
   state?: AnswerState;
-  verification?: "verified" | "partial" | "abstained" | "verification_failed";
+  verification?: VerificationOutcome;
+  outcome?: VerificationOutcome;
   abstained?: boolean;
   abstainTitle?: string;
   abstainBody?: string;
-  citations?: Citation[];
+  citations?: ChatCitation[];
   /** Transitional sample data; never represents claim verification. */
   evidence?: Evidence | null;
 }
@@ -45,8 +61,10 @@ export interface Conversation {
   category?: CategoryId;
 }
 
+/** Frontend request state; only backend-supported fields are serialized by chatApi. */
 export interface ChatRequest {
   message: string;
+  answerLanguage: AnswerLanguage;
   conversationId: string;
   category: CategoryId;
 }
@@ -57,14 +75,31 @@ export interface FaqItem {
   queryCount?: number;
 }
 
-export interface AssistantReply {
+/** Main-branch reply shape, including the fail-closed display state. */
+export interface MainAssistantReply {
   state: AnswerState;
-  verification?: "verified" | "partial" | "abstained" | "verification_failed";
+  verification?: VerificationOutcome;
   abstained?: boolean;
   text: string;
   demo: boolean;
   abstainTitle?: string;
   abstainBody?: string;
-  citations: Citation[];
+  citations: ChatCitation[];
   evidence?: Evidence | null;
 }
+
+/** API-oriented reply shape used by the teammate chat integration. */
+export interface ApiAssistantReply {
+  outcome: VerificationOutcome;
+  state?: AnswerState;
+  verification?: VerificationOutcome;
+  abstained?: boolean;
+  text: string;
+  demo?: boolean;
+  abstainTitle?: string;
+  abstainBody?: string;
+  citations: ChatCitation[];
+  evidence?: Evidence | null;
+}
+
+export type AssistantReply = MainAssistantReply | ApiAssistantReply;

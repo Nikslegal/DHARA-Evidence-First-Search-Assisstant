@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.core.config import Settings
 from app.schemas.api import ChatResponse, HealthResponse
 from app.schemas.evidence import EvidenceBundle
+from app.schemas.answer import AnswerRequest
 from app.schemas.verification import VerificationResult, VerifiedAnswer
 
 
@@ -26,6 +27,24 @@ def _abstention_result() -> VerificationResult:
 
 def test_health_response_defaults_to_liveness_status() -> None:
     assert HealthResponse().model_dump() == {"status": "ok"}
+
+
+def test_answer_request_accepts_legacy_shape_and_bounded_strict_history() -> None:
+    assert AnswerRequest(query="Question").history == ()
+    request = AnswerRequest(query="What about that?", history=[
+        {"role": "user", "content": "Tell me about savings accounts."},
+        {"role": "assistant", "content": "Context only."},
+    ])
+    assert len(request.history) == 2
+    for history in (
+        [{"role": "system", "content": "bad"}],
+        [{"role": "user", "content": " "}],
+        [{"role": "user", "content": "x" * 2001}],
+        [{"role": "user", "content": "x"}] * 7,
+        [{"role": "user", "content": "x", "extra": True}],
+    ):
+        with pytest.raises(ValidationError):
+            AnswerRequest(query="Question", history=history)
 
 
 def test_chat_response_composes_existing_verification_and_evidence_schemas() -> None:
@@ -98,3 +117,13 @@ def test_cors_origins_are_explicit_normalized_and_deduplicated() -> None:
 def test_invalid_or_wildcard_cors_origins_are_rejected(origin: str) -> None:
     with pytest.raises(ValidationError, match="api_cors_origins"):
         Settings(_env_file=None, api_cors_origins=(origin,))
+
+
+def test_production_rejects_http_cors_origin() -> None:
+    with pytest.raises(ValidationError, match="HTTPS"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            database_url="postgresql+psycopg://fixture.invalid/dhara",
+            api_cors_origins=("http://localhost:5173",),
+        )

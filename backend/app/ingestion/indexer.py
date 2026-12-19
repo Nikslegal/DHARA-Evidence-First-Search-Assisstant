@@ -20,7 +20,7 @@ from app.core.config import get_settings  # noqa: E402
 from app.database.session import create_session_factory, create_sqlite_engine, init_db  # noqa: E402
 from app.ingestion.chunker import chunk_document  # noqa: E402
 from app.models.chunks import DocumentChunk  # noqa: E402
-from app.models.crawl import CrawledDocument  # noqa: E402
+from app.models.crawl import CrawlUrlState, CrawledDocument  # noqa: E402
 from app.retrieval.embeddings import LocalMultilingualEmbedder, PassageEmbedder  # noqa: E402
 from app.schemas.crawl import IndexingSummary  # noqa: E402
 
@@ -86,7 +86,12 @@ def run_indexing_pipeline(
     embedder: PassageEmbedder | None = None,
     exclude_urls: list[str] | None = None,
 ) -> IndexingSummary:
-    """Index all stored documents atomically, replacing chunks when source hashes change."""
+    """Index successful crawl documents, replacing chunks when source hashes change.
+
+    CrawlUrlState.status is the authoritative eligibility field. Ineligible
+    documents remain in the crawl store for audit history, but their chunks are
+    removed so they cannot be returned by search.
+    """
     settings = get_settings()
     effective_db_path = _resolve_repo_path(db_path or settings.crawler_sqlite_path)
     target_tokens = (
@@ -132,7 +137,10 @@ def run_indexing_pipeline(
         with session_factory.begin() as session:
             documents = session.scalars(
                 select(CrawledDocument)
-                .options(selectinload(CrawledDocument.pages))
+                .options(
+                    selectinload(CrawledDocument.pages),
+                    selectinload(CrawledDocument.url_state),
+                )
                 .order_by(CrawledDocument.id)
             ).all()
             documents_scanned = len(documents)
@@ -162,6 +170,16 @@ def run_indexing_pipeline(
                     .where(DocumentChunk.document_id == document.id)
                     .order_by(DocumentChunk.chunk_index)
                 ).all()
+                if document.url_state.status != "success":
+                    if existing_chunks:
+                        session.execute(
+                            delete(DocumentChunk).where(
+                                DocumentChunk.document_id == document.id
+                            )
+                        )
+                        chunks_deleted += len(existing_chunks)
+                    continue
+
                 chunk_data = chunk_document(
                     document,
                     target_tokens=target_tokens,

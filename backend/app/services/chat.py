@@ -52,6 +52,26 @@ _ELIGIBILITY_INTENT_TERMS = frozenset({
     "eligible", "eligibility", "criteria", "criterion", "qualification",
     "qualifications",
 })
+_FOLLOW_UP_RE = re.compile(
+    r"^\s*(?:(?:and\s+)?(?:what|how)\s+about\b"
+    r"|(?:and\s+)?(?:the\s+)?same\s+(?:for|with|as)\b"
+    r"|(?:and\s+)?(?:for|with|about)\s+(?:it|that|those|these|they|them|there|their)\b)",
+    re.IGNORECASE,
+)
+
+
+def resolve_retrieval_query(request: AnswerRequest) -> str:
+    """Deterministically add recent user-question context to elliptical follow-ups."""
+    query = request.query
+    if not request.history or not _FOLLOW_UP_RE.search(query):
+        return query
+    prior_questions = [
+        message.content.strip()
+        for message in request.history
+        if message.role == "user" and message.content.strip()
+    ][-2:]
+    # Keep the literal latest question intact so context can clarify, never replace intent.
+    return " ".join((*prior_questions, query)) if prior_questions else query
 
 
 def _relevant_evidence_bundle(query: str, bundle: EvidenceBundle) -> EvidenceBundle:
@@ -221,10 +241,11 @@ class ChatService:
             )
 
         stage_started = time.perf_counter()
+        retrieval_query = resolve_retrieval_query(request)
         try:
             chunks = await asyncio.to_thread(
                 self._retriever,
-                request.query,
+                retrieval_query,
                 top_k=self._top_k,
                 database=database,
             )
@@ -249,7 +270,7 @@ class ChatService:
         stage_started = time.perf_counter()
         try:
             evidence = self._evidence_builder(chunks, source_metadata=source_metadata)
-            evidence = _relevant_evidence_bundle(request.query, evidence)
+            evidence = _relevant_evidence_bundle(retrieval_query, evidence)
         finally:
             logger.info(
                 "chat_stage=evidence_preparation duration_ms=%.3f",

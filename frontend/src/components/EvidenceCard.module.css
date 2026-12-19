@@ -12,9 +12,16 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
 }
 
+.context {
+  flex: 1 1 160px;
+  color: var(--purple);
+  font-size: 12px;
+  line-height: 1.4;
+}
 .toggle {
   flex: none;
   min-height: 32px;

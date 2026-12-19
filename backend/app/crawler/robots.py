@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ipaddress
 import re
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
 
+from app.crawler.transport import (
+    ResponseTooLargeError,
+    configured_response_limit,
+    read_response_bounded,
+    safe_transport_reason,
+)
 from app.crawler.url_policy import has_private_or_auth_path, validate_request_url
 
 
@@ -292,8 +299,37 @@ def fetch_robots_txt(
     client: httpx.Client | None = None,
     allowed_hosts: set[str] | None = None,
     max_redirects: int = 5,
+    max_response_bytes: int | None = None,
 ) -> RobotsDocument:
     """Fetch and parse a robots.txt resource using httpx."""
+    max_response_bytes = configured_response_limit(max_response_bytes)
+    try:
+        initial_host = (urlsplit(robots_url).hostname or "").lower()
+    except ValueError:
+        initial_host = ""
+    hosts = {host.lower() for host in (allowed_hosts or ({initial_host} if initial_host else set()))}
+    valid, reason = validate_request_url(robots_url, allowed_hosts=hosts)
+    if valid and has_private_or_auth_path(robots_url):
+        valid, reason = False, "authenticated_or_private_scope"
+    if valid:
+        try:
+            hostname = (urlsplit(robots_url).hostname or "").rstrip(".").lower()
+            address = ipaddress.ip_address(hostname)
+            if not address.is_global:
+                valid, reason = False, "non_public_ip_address"
+        except ValueError:
+            if hostname == "localhost" or hostname.endswith((".localhost", ".local")):
+                valid, reason = False, "non_public_host"
+    if not valid:
+        return RobotsDocument(
+            source_url=robots_url,
+            final_url=robots_url,
+            status_code=None,
+            content_type=None,
+            raw_text="",
+            error=f"robots_url_{reason}",
+        )
+
     headers = {
         "User-Agent": user_agent,
         "Accept": "text/plain,text/*;q=0.9,*/*;q=0.1",
@@ -304,57 +340,109 @@ def fetch_robots_txt(
         follow_redirects=False,
         headers=headers,
     )
+    response: httpx.Response | None = None
     try:
-        hosts = {host.lower() for host in (allowed_hosts or {urlparse(robots_url).hostname or ""})}
         current_url = robots_url
-        valid, reason = validate_request_url(current_url, allowed_hosts=hosts)
-        if valid and has_private_or_auth_path(current_url):
-            valid, reason = False, "authenticated_or_private_scope"
-        if not valid:
-            raise ValueError(f"robots_url_{reason}")
-        for redirect_count in range(max_redirects + 1):
-            response = active_client.get(current_url, headers=headers, follow_redirects=False)
-            if not response.is_redirect or "location" not in response.headers:
-                break
-            if redirect_count >= max_redirects:
-                raise ValueError("robots_too_many_redirects")
-            from urllib.parse import urljoin
-
-            next_url = urljoin(current_url, response.headers["location"])
-            valid, reason = validate_request_url(next_url, allowed_hosts=hosts)
-            if valid and has_private_or_auth_path(next_url):
-                valid, reason = False, "authenticated_or_private_scope"
-            if not valid:
-                raise ValueError(f"robots_redirect_blocked:{reason}")
-            current_url = next_url
-        else:  # pragma: no cover - loop exits through response or exception
-            raise ValueError("robots_too_many_redirects")
+        redirect_hops = 0
+        while True:
+            request = active_client.build_request("GET", current_url, headers=headers)
+            response = active_client.send(request, stream=True, follow_redirects=False)
+            if response.is_redirect and "location" in response.headers:
+                redirect_hops += 1
+                status_code = response.status_code
+                content_type = response.headers.get("content-type")
+                if redirect_hops > max_redirects:
+                    response.close()
+                    return RobotsDocument(
+                        source_url=robots_url,
+                        final_url=current_url,
+                        status_code=status_code,
+                        content_type=content_type,
+                        raw_text="",
+                        error="too_many_redirects",
+                    )
+                next_url = urljoin(current_url, response.headers["location"])
+                valid, reason = validate_request_url(next_url, allowed_hosts=hosts)
+                if valid and has_private_or_auth_path(next_url):
+                    valid, reason = False, "authenticated_or_private_scope"
+                if valid:
+                    parts = urlsplit(next_url)
+                    next_host = (parts.hostname or "").rstrip(".").lower()
+                    if parts.scheme.lower() != "https":
+                        valid, reason = False, "invalid_scheme"
+                    else:
+                        try:
+                            address = ipaddress.ip_address(next_host)
+                            if not address.is_global:
+                                valid, reason = False, "non_public_ip_address"
+                        except ValueError:
+                            if next_host == "localhost" or next_host.endswith((".localhost", ".local")):
+                                valid, reason = False, "non_public_host"
+                if not valid:
+                    response.close()
+                    return RobotsDocument(
+                        source_url=robots_url,
+                        final_url=next_url,
+                        status_code=status_code,
+                        content_type=content_type,
+                        raw_text="",
+                        error="redirect_blocked",
+                    )
+                response.close()
+                current_url = next_url
+                continue
+            break
         content_type = response.headers.get("content-type")
         if 200 <= response.status_code < 300:
+            raw_body = read_response_bounded(
+                response,
+                max_response_bytes=max_response_bytes,
+            )
             return parse_robots_txt(
-                response.text,
+                raw_body.decode(response.encoding or "utf-8", errors="replace"),
                 source_url=robots_url,
-                final_url=str(response.url),
+                final_url=current_url,
                 status_code=response.status_code,
                 content_type=content_type,
             )
+        response.close()
         return RobotsDocument(
             source_url=robots_url,
-            final_url=str(response.url),
+            final_url=current_url,
             status_code=response.status_code,
             content_type=content_type,
             raw_text="",
             error=None if response.status_code in (404, 410) else f"HTTP {response.status_code}",
         )
-    except (httpx.HTTPError, ValueError) as exc:
+    except ResponseTooLargeError:
         return RobotsDocument(
             source_url=robots_url,
             final_url=robots_url,
             status_code=None,
             content_type=None,
             raw_text="",
-            error=f"{type(exc).__name__}: {exc}",
+            error="response_too_large",
+        )
+    except httpx.HTTPError as exc:
+        return RobotsDocument(
+            source_url=robots_url,
+            final_url=robots_url,
+            status_code=None,
+            content_type=None,
+            raw_text="",
+            error=safe_transport_reason(exc),
+        )
+    except (UnicodeError, ValueError):
+        return RobotsDocument(
+            source_url=robots_url,
+            final_url=robots_url,
+            status_code=None,
+            content_type=None,
+            raw_text="",
+            error="invalid_redirect_url",
         )
     finally:
+        if response is not None:
+            response.close()
         if owns_client:
             active_client.close()

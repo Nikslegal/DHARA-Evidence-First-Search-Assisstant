@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { readConversations, sanitizeMessage } from "./useChat";
+import { conversationHistory, readConversations, sanitizeMessage } from "./useChat";
 import { isDisplayableAnswer } from "../components/ChatMessage";
 
 describe("persisted conversation safety", () => {
+  it("uses only verified or partial answers and bounds history to six messages", () => {
+    const messages = [
+      { id: "u0", role: "user" as const, text: "Old", createdAt: "" },
+      ...Array.from({ length: 4 }, (_, i) => ({ id: `u${i + 1}`, role: "user" as const, text: `Question ${i}`, createdAt: "" })),
+      { id: "a1", role: "assistant" as const, state: "answer" as const, verification: "verified" as const, text: "Verified answer", createdAt: "" },
+      { id: "a2", role: "assistant" as const, state: "abstention" as const, verification: "abstained" as const, text: "Abstention", createdAt: "" },
+      { id: "a3", role: "assistant" as const, state: "error" as const, verification: "verification_failed" as const, text: "Error", createdAt: "" },
+    ];
+    const history = conversationHistory(messages);
+    expect(history).toHaveLength(6);
+    expect(history.map((message) => message.content)).not.toContain("Abstention");
+    expect(history.map((message) => message.content)).not.toContain("Error");
+    expect(history.map((message) => message.content)).toContain("Verified answer");
+  });
   it("keeps a legacy answer turn but removes its text and all stored verification claims", () => {
     const saved = {
       id: "assistant-1",

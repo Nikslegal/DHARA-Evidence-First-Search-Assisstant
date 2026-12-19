@@ -261,6 +261,22 @@ def test_cors_with_no_configured_origins_does_not_reflect_origin() -> None:
     assert "access-control-allow-origin" not in response.headers
 
 
+def test_chat_requests_are_rate_limited(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api.dependencies import _chat_attempts
+
+    monkeypatch.setattr("app.api.dependencies._chat_attempts", {})
+    service = FakeChatService()
+    settings = Settings(_env_file=None, chat_rate_limit_per_minute=2)
+    app = create_app(settings=settings, chat_service=service)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        first = client.post("/api/v1/chat", json={"query": "One"})
+        second = client.post("/api/v1/chat", json={"query": "Two"})
+        third = client.post("/api/v1/chat", json={"query": "Three"})
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert third.status_code == 429
+
+
 def test_openapi_documents_chat_success_and_safe_error_responses() -> None:
     schema = create_app(settings=Settings(_env_file=None)).openapi()
     operation = schema["paths"]["/api/v1/chat"]["post"]
@@ -360,7 +376,7 @@ def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> Non
                     "abstention_reason": None,
                     "claims": [{
                         "claim_id": "c1",
-                        "text": "The fixture contains a synthetic statement.",
+                        "text": "Synthetic fixture statement.",
                         "evidence_ids": [evidence_id],
                     }],
                 }
@@ -373,16 +389,11 @@ def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> Non
                     if item["evidence_id"] == evidence_id
                     for candidate in item["sentence_candidates"]
                 )
-                result = {"assessments": [{
-                    "claim_id": claim["claim_id"],
-                    "status": "supported",
-                    "explanation": "Synthetic assessment.",
-                    "supporting_evidence_ids": [evidence_id],
-                    "contradicting_evidence_ids": [],
-                    "supporting_quotes": [{
-                        "evidence_id": evidence_id,
-                        "sentence_index": sentence_index,
-                    }],
+                result = {"a": [{
+                    "c": claim["claim_id"],
+                    "s": "s",
+                    "x": [],
+                    "q": [{"e": evidence_id, "n": sentence_index}],
                 }]}
             return GenerationResult(text=json.dumps(result), model="fake")
 
@@ -433,7 +444,7 @@ def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> Non
         ) as client:
             response = client.post(
                 "/api/v1/chat",
-                json={"query": "What does the fixture state?"},
+                json={"query": "What does the synthetic fixture statement say?"},
             )
         assert response.status_code == 200
         body = response.json()

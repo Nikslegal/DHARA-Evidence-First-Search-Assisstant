@@ -93,3 +93,6 @@
   .sectionTitleRow { align-items: flex-start; }
   .demoBadge, .liveBadge { margin-top: 2px; font-size: 9px; }
 }
+@media (max-height: 480px) {
+  .window { flex: 1 0 auto; overflow: visible; }
+}

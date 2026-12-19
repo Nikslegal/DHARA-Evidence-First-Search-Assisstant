@@ -1,6 +1,11 @@
-import type { ChatRequest, Language, AssistantReply, Citation, CategoryId, FaqItem } from "../types/chat";
+import type { AssistantReply, ChatRequest, Citation, CategoryId, FaqItem, Language } from "../types/chat";
 import { demoFaqs } from "../content/faqs";
-import { detectLanguage, toRequestedLanguage, type RequestedLanguage } from "../utils/detectLanguage";
+import {
+  detectLanguage,
+  toRequestedLanguage as detectedLanguageToRequest,
+  type RequestedLanguage,
+} from "../utils/detectLanguage";
+import { toRequestedLanguage as configuredAnswerLanguage } from "./answerLanguage";
 import { approvedAuBankSourceUrl } from "../utils/sourceUrl";
 
 type ResolvedLanguage = "english" | "hindi" | "hinglish";
@@ -14,6 +19,9 @@ type ApiChatResponse = {
       abstention_reason?: unknown;
       citations?: unknown;
     };
+  };
+  evidence?: {
+    evidence?: unknown;
   };
 };
 
@@ -32,18 +40,34 @@ export async function requestFaqs(_language: Language, _category: CategoryId): P
 }
 
 export class ApiConfigurationError extends Error {
-  constructor(message = "The chat API endpoint is not configured.") { super(message); this.name = "ApiConfigurationError"; }
+  constructor(message = "The chat API endpoint is not configured.") {
+    super(message);
+    this.name = "ApiConfigurationError";
+  }
 }
 
 export function requestedLanguage(query: string): RequestedLanguage {
-  return toRequestedLanguage(detectLanguage(query));
+  return detectedLanguageToRequest(detectLanguage(query));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-function citationsFrom(value: unknown): Citation[] {
+function evidenceExcerpts(value: unknown): Map<string, string[]> | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value)) return new Map();
+  const excerpts = new Map<string, string[]>();
+  for (const item of value) {
+    if (!isRecord(item) || !isRecord(item.citation)) continue;
+    const citationId = typeof item.citation.citation_id === "string" ? item.citation.citation_id.trim() : "";
+    const excerpt = typeof item.text === "string" ? item.text.trim() : "";
+    if (citationId && excerpt) excerpts.set(citationId, [...(excerpts.get(citationId) ?? []), excerpt]);
+  }
+  return excerpts;
+}
+
+function citationsFrom(value: unknown, excerpts: Map<string, string[]> | null): Citation[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry) => {
     if (!isRecord(entry)) return [];
@@ -51,9 +75,24 @@ function citationsFrom(value: unknown): Citation[] {
     const documentId = entry.document_id;
     const contentSha256 = typeof entry.content_sha256 === "string" ? entry.content_sha256.trim() : "";
     const url = typeof entry.url === "string" ? approvedAuBankSourceUrl(entry.url) : null;
-    if (!citationId || !Number.isInteger(documentId) || !contentSha256 || !url) return [];
+    if (
+      !citationId ||
+      !Number.isInteger(documentId) ||
+      !contentSha256 ||
+      !url ||
+      (excerpts !== null && !excerpts.has(citationId))
+    ) return [];
     const title = typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : undefined;
-    return [{ citationId, documentId: documentId as number, contentSha256, title, url }];
+    const citation = {
+      citationId,
+      documentId: documentId as number,
+      contentSha256,
+      title,
+      url,
+      verified: true,
+      excerpts: excerpts?.get(citationId) ?? [],
+    };
+    return [citation as Citation];
   });
 }
 
@@ -78,16 +117,28 @@ function abstentionText(reason: unknown, language: RequestedLanguage | ResolvedL
 }
 
 function safeErrorReply(): AssistantReply {
-  return { state: "error", verification: "verification_failed", text: "", demo: false, citations: [] };
+  return {
+    state: "error",
+    verification: "verification_failed",
+    outcome: "verification_failed",
+    text: "",
+    demo: false,
+    citations: [],
+  } as AssistantReply;
 }
 
 /** Validate backend output and expose only its verified, accepted answer content. */
-export function mapChatResponse(payload: unknown, query: string): AssistantReply {
+export function mapChatResponse(
+  payload: unknown,
+  query: string,
+  languageOverride?: RequestedLanguage,
+): AssistantReply {
   if (!isRecord(payload)) return safeErrorReply();
   const result = payload as ApiChatResponse;
   const verification = result.verification;
   const answer = verification?.answer;
   if (!answer) return safeErrorReply();
+  const excerpts = evidenceExcerpts(result.evidence?.evidence);
 
   if (
     (verification?.status === "verified" || verification?.status === "partial") &&
@@ -95,53 +146,66 @@ export function mapChatResponse(payload: unknown, query: string): AssistantReply
     typeof answer.answer === "string" &&
     answer.answer.trim().length > 0
   ) {
-    // This marker is assigned only after the explicit verification state is accepted.
-    const citations = citationsFrom(answer.citations).map((citation) => ({ ...citation, verified: true }));
+    // The display marker is assigned only after the explicit verification state and
+    // provenance-bearing citations have both been accepted.
+    const citations = citationsFrom(answer.citations, excerpts);
     if (citations.length === 0) return safeErrorReply();
+    const outcome = verification.status;
     return {
       state: "answer",
-      verification: verification.status,
+      verification: outcome,
+      outcome,
       text: answer.answer,
       demo: false,
       citations,
-    };
+    } as AssistantReply;
   }
 
   if (verification?.status === "abstained" && answer.status === "abstained") {
     const language = isResolvedLanguage(answer.response_language)
       ? answer.response_language
-      : requestedLanguage(query);
+      : languageOverride ?? requestedLanguage(query);
     return {
       state: "abstention",
       verification: "abstained",
+      outcome: "abstained",
       text: abstentionText(answer.abstention_reason, language),
       demo: false,
       abstained: true,
       citations: [],
-    };
+    } as AssistantReply;
   }
   // verification_failed, unknown statuses, and inconsistent state pairs fail closed.
   return safeErrorReply();
 }
 
-/** Translate the frontend-only conversation state into the backend's strict request schema. */
+/** Serialize only fields accepted by the backend chat request schema. */
 export async function requestAnswer(request: ChatRequest, signal?: AbortSignal): Promise<AssistantReply> {
   if (!apiBase) throw new ApiConfigurationError();
   const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
+  const requested = request.answerLanguage === "auto"
+    ? requestedLanguage(request.message)
+    : configuredAnswerLanguage(request.answerLanguage);
   const response = await fetch(`${apiBase}${endpoint}`, {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify({
       query: request.message,
-      requested_language: requestedLanguage(request.message),
+      requested_language: requested,
       max_output_tokens: 2048,
     }),
-    // Allow time for sequential generation and verification calls to local Ollama.
-    // Keep the timeout abort so stalled requests still terminate.
+    // Allow time for sequential generation and verification calls to local Ollama,
+    // while retaining caller cancellation and a bounded timeout.
     signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
   });
   if (!response.ok) throw new Error(`Chat API returned HTTP ${response.status}.`);
+  if (!(response.headers.get("content-type") ?? "").includes("application/json")) {
+    throw new Error("The chat service returned a non-JSON response.");
+  }
 
   const payload: unknown = await response.json();
-  return mapChatResponse(payload, request.message);
+  if (!isRecord(payload) || !isRecord(payload.evidence) || !Array.isArray(payload.evidence.evidence)) {
+    throw new Error("The chat service returned an invalid response.");
+  }
+  return mapChatResponse(payload, request.message, requested);
 }

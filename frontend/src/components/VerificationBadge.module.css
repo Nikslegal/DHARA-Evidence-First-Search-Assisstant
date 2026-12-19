@@ -20,3 +20,27 @@
   color: var(--plum);
   border: 1px solid var(--orange);
 }
+
+.partial {
+  background: #fff0dc;
+  color: var(--plum);
+  border: 1px solid var(--orange);
+}
+
+.neutral {
+  background: var(--white);
+  color: var(--purple);
+  border: 1px solid var(--line);
+}
+
+.abstained {
+  background: #f3effa;
+  color: var(--plum);
+  border: 1px dashed var(--purple);
+}
+
+.failed {
+  background: #fff0f0;
+  color: #842b2b;
+  border: 1px solid #b54747;
+}

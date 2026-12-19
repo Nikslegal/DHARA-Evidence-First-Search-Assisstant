@@ -1,30 +1,41 @@
 import { useState } from "react";
 import { copy } from "../content/copy";
-import type { Citation, Language } from "../types/chat";
-import { VerificationBadge } from "./VerificationBadge";
+import type { Citation, CitationEvidence, Language } from "../types/chat";
 import { approvedAuBankSourceUrl } from "../utils/sourceUrl";
+import { VerificationBadge } from "./VerificationBadge";
 import styles from "./EvidenceCard.module.css";
 
-interface EvidenceCardProps {
+type EvidenceCardProps = {
   cardId: string;
-  evidence: Citation;
   language: Language;
   defaultOpen?: boolean;
-}
+} & (
+  | { evidence: Citation; citation?: CitationEvidence }
+  | { citation: CitationEvidence; evidence?: Citation }
+);
 
-export function EvidenceCard({ cardId, evidence, language, defaultOpen = true }: EvidenceCardProps) {
+export function EvidenceCard({ cardId, evidence, citation, language, defaultOpen = true }: EvidenceCardProps) {
   const text = copy[language];
   const [open, setOpen] = useState(defaultOpen);
   const panelId = `evidence-${cardId}`;
-  const safeUrl = approvedAuBankSourceUrl(evidence.url);
+  const citationId = evidence?.citationId ?? citation?.citationId ?? "";
+  const title = evidence?.title ?? citation?.title;
+  const safeUrl = approvedAuBankSourceUrl(evidence?.url ?? citation?.url ?? "");
+  const excerpts = citation?.excerpts ?? [];
+  const hasProvenance = evidence !== undefined &&
+    Number.isInteger(evidence.documentId) &&
+    typeof evidence.contentSha256 === "string" &&
+    Boolean(evidence.contentSha256.trim());
+  const verified = evidence?.verified === true && hasProvenance && safeUrl !== null;
 
   return (
     <section className={styles.card} aria-label={text.evidenceLabel}>
       <div className={styles.top}>
         <VerificationBadge
-          tone={evidence.verified ? "verified" : "sample"}
-          label={evidence.verified ? text.sourceVerified : safeUrl ? text.samplePreview : text.sourceUnavailable}
+          tone={verified ? "verified" : "neutral"}
+          label={verified ? text.sourceVerified : safeUrl ? text.samplePreview : text.sourceUnavailable}
         />
+        <span className={styles.context}>{text.citationContext}</span>
         <button
           type="button"
           className={styles.toggle}
@@ -35,9 +46,13 @@ export function EvidenceCard({ cardId, evidence, language, defaultOpen = true }:
           {open ? text.hideEvidence : text.showEvidence}
         </button>
       </div>
-      {evidence.title ? <h3 className={styles.title}>{evidence.title}</h3> : null}
+      {title ? <h3 className={styles.title}>{title}</h3> : null}
       {open ? (
         <div className={styles.body} id={panelId}>
+          {excerpts.map((excerpt, index) => (
+            <p className={styles.excerpt} key={`${citationId}-${index}`}>{excerpt}</p>
+          ))}
+          {excerpts.length === 0 ? <p className={styles.missing}>{text.noSourceLink}</p> : null}
           {safeUrl ? (
             <p>
               <span>{text.visitSource}: </span>
@@ -49,7 +64,9 @@ export function EvidenceCard({ cardId, evidence, language, defaultOpen = true }:
           ) : (
             <p className={styles.missing}>{text.noSourceLink}</p>
           )}
-          <p className={styles.checked}><span>{text.citationIdLabel}: </span>{evidence.citationId}</p>
+          {citationId ? (
+            <p className={styles.checked}><span>{text.citationIdLabel}: </span>{citationId}</p>
+          ) : null}
         </div>
       ) : null}
     </section>

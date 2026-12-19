@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { copy } from "../content/copy";
-import { categoryLabel } from "../content/copy";
+import { categoryLabel, copy } from "../content/copy";
 import { formatStamp } from "../utils/format";
 import type { CategoryId, Conversation, Language } from "../types/chat";
 import { IconMessages, IconPlus } from "./Icons";

@@ -1,47 +1,54 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { copy } from "../content/copy";
-import type { Language } from "../types/chat";
-import { createBrowserSpeechRecognition, resolveSpeechLocale, SpeechTranscriptBuffer, type SpeechRecognitionLike } from "../services/speechRecognition";
+import type { AnswerLanguage, Language, SpeechLocale } from "../types/chat";
+import {
+  cancelRecognition,
+  createBrowserSpeechRecognition,
+  defaultSpeechLocale,
+  mergeTranscript,
+  SpeechTranscriptBuffer,
+  speechErrorState,
+  voiceStateAfterEnd,
+  type SpeechRecognitionLike,
+  type VoiceState,
+} from "../services/speechRecognition";
 import { IconClose, IconMic, IconSend } from "./Icons";
 import styles from "./ChatInput.module.css";
 
-type VoiceState = "idle" | "starting" | "recording" | "processing" | "denied" | "noSpeech" | "error" | "unsupported" | "ready";
-
-function abortRecognition(recognition: SpeechRecognitionLike | null) {
-  if (!recognition) return;
-  recognition.onstart = null;
-  recognition.onresult = null;
-  recognition.onerror = null;
-  recognition.onend = null;
-  try {
-    if (recognition.abort) recognition.abort();
-    else recognition.stop();
-  } catch {
-    /* already stopped */
-  }
-}
-
 interface ChatInputProps {
   language: Language;
+  answerLanguage: AnswerLanguage;
+  onAnswerLanguageChange: (language: AnswerLanguage) => void;
   disabled: boolean;
   focusSignal: number;
   onSend: (message: string) => void;
   onCancel: () => void;
 }
 
-export function ChatInput({ language, disabled, focusSignal, onSend, onCancel }: ChatInputProps) {
+export function ChatInput({
+  language,
+  answerLanguage,
+  onAnswerLanguageChange,
+  disabled,
+  focusSignal,
+  onSend,
+  onCancel,
+}: ChatInputProps) {
   const text = copy[language];
-  const voiceText = text;
   const fieldId = useId();
   const statusId = useId();
+  const answerLanguageId = useId();
+  const speechLocaleId = useId();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const [value, setValue] = useState("");
-  const [voiceState, setVoiceState] = useState<VoiceState>("idle");
+  const originalDraftRef = useRef("");
   const hasTranscriptRef = useRef(false);
   const stopRequestedRef = useRef(false);
-  const draftBeforeRecordingRef = useRef("");
+  const [value, setValue] = useState("");
+  const [voiceState, setVoiceState] = useState<VoiceState>("idle");
+  const [speechLocale, setSpeechLocale] = useState<SpeechLocale>(defaultSpeechLocale);
+  const listening = voiceState === "starting" || voiceState === "recording" || voiceState === "processing";
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -54,18 +61,18 @@ export function ChatInput({ language, disabled, focusSignal, onSend, onCancel }:
     field.style.height = `${Math.min(field.scrollHeight, 140)}px`;
   }, [value]);
 
-  useEffect(() => {
-    return () => {
-      abortRecognition(recognitionRef.current);
-    };
+  useEffect(() => () => {
+    cancelRecognition(recognitionRef.current, originalDraftRef.current);
+    recognitionRef.current = null;
   }, []);
 
   function submit() {
     const message = value.trim();
-    if (!message || disabled) return;
+    if (!message || disabled || listening) return;
     onSend(message);
     setValue("");
-    abortRecognition(recognitionRef.current);
+    cancelRecognition(recognitionRef.current, originalDraftRef.current);
+    recognitionRef.current = null;
     setVoiceState("idle");
   }
 
@@ -88,71 +95,68 @@ export function ChatInput({ language, disabled, focusSignal, onSend, onCancel }:
       try {
         recognitionRef.current?.stop();
       } catch {
-        /* already stopped */
+        setVoiceState(hasTranscriptRef.current ? "ready" : "noSpeech");
       }
       return;
     }
-    if (voiceState === "processing") return;
+    if (listening) return;
 
+    cancelRecognition(recognitionRef.current, originalDraftRef.current);
+    recognitionRef.current = null;
     const recognition = createBrowserSpeechRecognition();
     if (!recognition) {
       setVoiceState("unsupported");
       return;
     }
 
+    originalDraftRef.current = value;
     hasTranscriptRef.current = false;
     stopRequestedRef.current = false;
-    draftBeforeRecordingRef.current = value;
     const transcriptBuffer = new SpeechTranscriptBuffer();
-    recognition.lang = resolveSpeechLocale();
+    recognition.lang = speechLocale;
     recognition.interimResults = true;
     recognition.continuous = true;
     recognition.onstart = () => setVoiceState("recording");
     recognition.onresult = (event) => {
       const transcript = transcriptBuffer.update(event);
-      if (!transcript) return;
-      const draft = draftBeforeRecordingRef.current;
-      setValue(draft ? `${draft} ${transcript}` : transcript);
-      hasTranscriptRef.current = true;
+      setValue(mergeTranscript(originalDraftRef.current, transcript));
+      hasTranscriptRef.current = transcript.length > 0;
       if (stopRequestedRef.current) setVoiceState("processing");
     };
-    recognition.onerror = (event) => {
-      const error = event.error ?? "";
-      setVoiceState(error === "not-allowed" || error === "service-not-allowed" ? "denied" : error === "no-speech" ? "noSpeech" : "error");
-    };
-    recognition.onend = () => setVoiceState((current) => {
-      if (current === "denied" || current === "error" || current === "noSpeech" || current === "unsupported") return current;
-      return hasTranscriptRef.current ? "ready" : stopRequestedRef.current ? "noSpeech" : "idle";
-    });
+    recognition.onerror = (event) => setVoiceState(speechErrorState(event.error));
+    recognition.onend = () => setVoiceState((current) =>
+      voiceStateAfterEnd(current, hasTranscriptRef.current, stopRequestedRef.current));
     recognitionRef.current = recognition;
     setVoiceState("starting");
     try {
       recognition.start();
     } catch {
+      cancelRecognition(recognition, originalDraftRef.current);
+      recognitionRef.current = null;
       setVoiceState("error");
     }
   }
 
   function cancelVoice() {
-    abortRecognition(recognitionRef.current);
-    setValue(draftBeforeRecordingRef.current);
+    setValue(cancelRecognition(recognitionRef.current, originalDraftRef.current));
+    recognitionRef.current = null;
     stopRequestedRef.current = true;
+    hasTranscriptRef.current = false;
     setVoiceState("idle");
   }
 
   const voiceMessages: Record<VoiceState, string> = {
     idle: "",
-    starting: voiceText.voiceStarting,
-    recording: voiceText.voiceRecording,
-    processing: voiceText.voiceProcessing,
-    denied: voiceText.voicePermissionDenied,
-    noSpeech: voiceText.voiceNoSpeech,
-    error: voiceText.voiceError,
-    unsupported: voiceText.voiceUnavailable,
-    ready: voiceText.voiceTranscriptReady,
+    starting: text.voiceStarting,
+    recording: text.voiceRecording,
+    processing: text.voiceProcessing,
+    ready: text.voiceTranscriptReady,
+    denied: text.voicePermissionDenied,
+    noSpeech: text.voiceNoSpeech,
+    error: text.voiceError,
+    unsupported: text.voiceUnavailable,
   };
   const status = voiceMessages[voiceState];
-  const listening = voiceState === "starting" || voiceState === "recording" || voiceState === "processing";
 
   return (
     <form className={styles.composer} onSubmit={onSubmit}>
@@ -195,14 +199,31 @@ export function ChatInput({ language, disabled, focusSignal, onSend, onCancel }:
               <IconClose className={styles.icon} />
             </button>
           ) : null}
-          <button type="submit" className={styles.send} aria-label={text.send} disabled={disabled || value.trim() === ""}>
+          <button type="submit" className={styles.send} aria-label={text.send} disabled={disabled || listening || value.trim() === ""}>
             <span className={styles.sendLabel}>{text.send}</span>
             <IconSend className={styles.icon} />
           </button>
         </div>
-        <p id={statusId} className={status ? styles.status : styles.hint} role="status">
+        <div className={styles.preferences}>
+          <label htmlFor={answerLanguageId}>{text.answerLanguage}</label>
+          <select id={answerLanguageId} value={answerLanguage} disabled={disabled || listening}
+            onChange={(event) => onAnswerLanguageChange(event.target.value as AnswerLanguage)}>
+            <option value="auto">{text.answerAuto}</option>
+            <option value="english">{text.english}</option>
+            <option value="hindi">{text.hindi}</option>
+            <option value="hinglish">{text.hinglish}</option>
+          </select>
+          <label htmlFor={speechLocaleId}>{text.speechLanguage}</label>
+          <select id={speechLocaleId} value={speechLocale} disabled={disabled || listening}
+            onChange={(event) => setSpeechLocale(event.target.value as SpeechLocale)}>
+            <option value="en-IN">{text.speechEnglish}</option>
+            <option value="hi-IN">{text.speechHindi}</option>
+          </select>
+        </div>
+        <p id={statusId} className={status ? styles.status : styles.hint} role="status" aria-live="polite">
           {status || text.composerHint}
         </p>
+        <p className={styles.hint}>{text.transcriptReview}</p>
         <p className={styles.hint}>{text.disclaimer}</p>
       </div>
     </form>

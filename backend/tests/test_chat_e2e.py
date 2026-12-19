@@ -89,7 +89,13 @@ class DeterministicProvider:
                 "explanation": "Deterministic synthetic test assessment.",
                 "supporting_evidence_ids": [evidence_id] if supported else [],
                 "contradicting_evidence_ids": [],
-                "supporting_quotes": [],
+                "supporting_quotes": ([{
+                    "evidence_id": evidence_id,
+                    "quote": next(
+                        item["text"] for item in payload["evidence"]
+                        if item["evidence_id"] == evidence_id
+                    ),
+                }] if supported else []),
             }
         return GenerationResult(text=json.dumps(response), model="synthetic-test-provider")
 

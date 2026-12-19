@@ -391,7 +391,13 @@ def test_postgresql_chat_uses_injected_pipeline_without_sqlite_fallback() -> Non
                     "explanation": "Synthetic assessment.",
                     "supporting_evidence_ids": [evidence_id],
                     "contradicting_evidence_ids": [],
-                    "supporting_quotes": [],
+                    "supporting_quotes": [{
+                        "evidence_id": evidence_id,
+                        "quote": next(
+                            item["text"] for item in payload["evidence"]
+                            if item["evidence_id"] == evidence_id
+                        ),
+                    }],
                 }
             return GenerationResult(text=json.dumps(result), model="fake")
 

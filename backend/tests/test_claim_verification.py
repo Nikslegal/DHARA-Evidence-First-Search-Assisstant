@@ -66,15 +66,31 @@ def _assessment(
 
 
 class FakeVerifier:
-    def __init__(self, *outputs: str | Exception) -> None:
+    def __init__(self, *outputs: str | Exception, auto_quote: bool = True) -> None:
         self.outputs = list(outputs)
         self.requests: list[GenerationRequest] = []
+        self.auto_quote = auto_quote
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
         self.requests.append(request)
         output = self.outputs.pop(0)
         if isinstance(output, Exception):
             raise output
+        if self.auto_quote:
+            try:
+                payload = json.loads(output)
+                if payload.get("status") == "supported" and not payload.get("supporting_quotes"):
+                    evidence = {
+                        item["evidence_id"]: item["text"]
+                        for item in json.loads(request.messages[-1].content.split("\n", 1)[1])["evidence"]
+                    }
+                    payload["supporting_quotes"] = [
+                        {"evidence_id": item, "quote": evidence[item][:1000]}
+                        for item in payload["supporting_evidence_ids"]
+                    ]
+                    output = json.dumps(payload)
+            except (ValueError, KeyError, TypeError):
+                pass
         return GenerationResult(text=output, model="offline-fake")
 
 
@@ -229,7 +245,7 @@ def test_unrelated_uncited_bundle_evidence_does_not_block_a_supported_claim() ->
     assert result.status == "verified"
     assert result.answer.claims[0].claim_id == "c1"
     assert len(verifier.requests) == 1
-    assert "Ignore unrelated excerpts" in " ".join(
+    assert "unrelated" in " ".join(
         verifier.requests[0].messages[0].content.split()
     )
 
@@ -283,6 +299,7 @@ def test_prompt_injection_is_marked_as_untrusted_data() -> None:
 
 
 @pytest.mark.parametrize("raw", ["not JSON", '{"status":"supported","status":"insufficient"}',
+                                  '{"c":"c3","s":"i","x":[],"q":[]}',
                                   _assessment("supported")])
 def test_malformed_or_inconsistent_output_fails_closed(raw: str) -> None:
     bundle = _bundle(_chunk(1, "Synthetic text."))
@@ -299,6 +316,91 @@ def test_unknown_verifier_evidence_reference_fails_closed() -> None:
     result = _run(answer, bundle, FakeVerifier(_assessment("supported", ("ev-not-supplied",))))
     assert result.claim_results[0].status == "not_assessed"
     assert result.accepted_claims == ()
+
+
+@pytest.mark.parametrize("source, quotes", [
+    ("The service is available online.", ("The service is available online.",)),
+    (
+        "Required documents\nProvide the following items:\nPhoto identification\nProof of address",
+        ("Photo identification", "Proof of address"),
+    ),
+    (
+        "Documents\n- Photo identification\n- Proof of address",
+        ("- Photo identification", "- Proof of address"),
+    ),
+])
+def test_supported_claim_requires_verbatim_quote_from_sentence_or_list(
+    source: str, quotes: tuple[str, ...],
+) -> None:
+    bundle = _bundle(_chunk(1, source))
+    evidence = bundle.evidence[0]
+    answer = _answer(bundle, ("c1", "The cited excerpt supports this requirement.", (0,)))
+    raw = _assessment("supported", (evidence.evidence_id,), supporting_quotes=[
+        {"evidence_id": evidence.evidence_id, "quote": quote} for quote in quotes
+    ])
+
+    verifier = FakeVerifier(raw, auto_quote=False)
+    result = _run(answer, bundle, verifier)
+
+    assert result.status == "verified"
+    assert result.claim_results[0].supporting_evidence_ids == (evidence.evidence_id,)
+    prompt_payload = json.loads(verifier.requests[0].messages[-1].content.split("\n", 1)[1])
+    assert prompt_payload["evidence"][0]["text"] == source
+    system_prompt = verifier.requests[0].messages[0].content
+    assert "complete structured excerpt" in system_prompt
+    assert "heading can establish the subject" in system_prompt
+    assert "introductory sentence can explain" in system_prompt
+    assert "unrelated list entries" in system_prompt
+    assert "every material" in system_prompt
+
+
+def test_two_evidence_sentences_can_jointly_support_claim() -> None:
+    bundle = _bundle(
+        _chunk(1, "The service is available online."),
+        _chunk(2, "It can be opened online."),
+    )
+    first, second = bundle.evidence
+    answer = _answer(bundle, ("c1", "The service can be opened online.", (0, 1)))
+    raw = _assessment(
+        "supported", (first.evidence_id, second.evidence_id), supporting_quotes=[
+            {"evidence_id": first.evidence_id, "quote": "The service is available online."},
+            {"evidence_id": second.evidence_id, "quote": "It can be opened online."},
+        ],
+    )
+
+    result = _run(answer, bundle, FakeVerifier(raw, auto_quote=False))
+
+    assert result.status == "verified"
+    assert result.answer.citations == (first.citation, second.citation)
+
+
+def test_supported_assessment_with_empty_quotes_fails_closed() -> None:
+    bundle = _bundle(_chunk(1, "The source supports the claim."))
+    evidence = bundle.evidence[0]
+    answer = _answer(bundle, ("c1", "Claim.", (0,)))
+    result = _run(answer, bundle, FakeVerifier(
+        _assessment("supported", (evidence.evidence_id,)), auto_quote=False,
+    ))
+    assert result.claim_results[0].status == "not_assessed"
+    assert result.status == "verification_failed"
+
+
+def test_unrelated_list_entries_do_not_support_claim() -> None:
+    source = (
+        "Required documents\nProvide the following items:\n"
+        "Photo identification\nProof of address\n"
+        "Available services\nMobile app access\nBranch support"
+    )
+    bundle = _bundle(_chunk(1, source))
+    answer = _answer(bundle, ("c1", "Required documents include mobile app access.", (0,)))
+    verifier = FakeVerifier(_assessment("insufficient"))
+
+    result = _run(answer, bundle, verifier)
+
+    assert result.answer.status == "abstained"
+    assert result.claim_results[0].status == "insufficient"
+    payload = json.loads(verifier.requests[0].messages[-1].content.split("\n", 1)[1])
+    assert payload["evidence"][0]["text"] == source
 
 
 def test_fabricated_supporting_quote_is_rejected() -> None:

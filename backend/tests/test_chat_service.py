@@ -94,7 +94,13 @@ class FakeProvider:
                 "explanation": "Synthetic assessment.",
                 "supporting_evidence_ids": [evidence_id] if supported else [],
                 "contradicting_evidence_ids": [],
-                "supporting_quotes": [],
+                "supporting_quotes": ([{
+                    "evidence_id": evidence_id,
+                    "quote": next(
+                        item["text"] for item in user_payload["evidence"]
+                        if item["evidence_id"] == evidence_id
+                    ),
+                }] if supported else []),
             }
         return GenerationResult(text=json.dumps(output), model="fake")
 

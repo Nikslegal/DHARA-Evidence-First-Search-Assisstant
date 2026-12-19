@@ -480,7 +480,13 @@ class _DeterministicChatProvider:
                 "explanation": "Deterministic synthetic test assessment.",
                 "supporting_evidence_ids": [evidence_id],
                 "contradicting_evidence_ids": [],
-                "supporting_quotes": [],
+                "supporting_quotes": [{
+                    "evidence_id": evidence_id,
+                    "quote": next(
+                        item["text"] for item in payload["evidence"]
+                        if item["evidence_id"] == evidence_id
+                    ),
+                }],
             }
         return GenerationResult(
             text=json.dumps(response),

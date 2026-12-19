@@ -61,6 +61,7 @@ def main() -> int:
         user_agent=settings.crawler_user_agent,
         timeout=settings.crawler_timeout_seconds,
         request_delay_seconds=args.delay,
+        allowed_hosts=set(settings.crawler_allowed_hosts),
     )
     stats = write_exclusion_review_and_update_inventory(
         reviews,

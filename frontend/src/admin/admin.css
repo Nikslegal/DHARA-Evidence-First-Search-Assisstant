@@ -110,15 +110,30 @@
   background: #fff1f1;
   color: var(--admin-danger);
 }
+.admin-loading-note, .availability-notice {
+  max-width: 1180px;
+  margin: 0 auto 16px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #eaf5f3;
+  color: var(--admin-muted);
+}
+.admin-card .availability-notice { margin: 12px 0; }
 
 .job-heading { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .job-heading strong { text-transform: capitalize; }
 .progress-track { height: 8px; overflow: hidden; border-radius: 999px; background: var(--admin-border); }
 .progress-track div { height: 100%; background: var(--admin-accent); transition: width .2s ease; }
+.progress-indeterminate div {
+  width: 35%;
+  animation: admin-progress 1.4s ease-in-out infinite alternate;
+}
+@keyframes admin-progress { to { transform: translateX(185%); } }
 .job-failed .job-heading strong { color: var(--admin-danger); }
 .job-failed .progress-track div { background: var(--admin-danger); }
 .stage-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; }
 .stage-list li { display: flex; justify-content: space-between; border-top: 1px solid var(--admin-border); padding-top: 6px; }
+.stage-counts { display: block; color: var(--admin-muted); margin-top: 4px; }
 .stage-list span { text-transform: capitalize; }
 .stage-list strong { text-transform: capitalize; font-size: 12px; }
 
@@ -129,9 +144,23 @@
 .section-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .section-heading h2 { margin: 0; }
 .section-heading span { color: var(--admin-muted); font-size: 12px; }
+.admin-card dl.refresh-timing-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin: 16px 0;
+}
+.admin-card dl.refresh-timing-grid div {
+  display: block;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+}
+.refresh-timing-grid dt { color: var(--admin-muted); font-size: 12px; }
+.refresh-timing-grid dd { margin: 4px 0 0; font-weight: 700; overflow-wrap: anywhere; }
 .history-list article {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) 150px 100px 220px;
+  grid-template-columns: minmax(140px, 1fr) 150px 90px repeat(3, minmax(150px, 1fr));
   gap: 12px;
   align-items: center;
   padding: 10px 0;
@@ -166,6 +195,7 @@
   .admin-header-actions { flex-direction: column; }
   .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .history-list article { grid-template-columns: 1fr; gap: 4px; }
+  .admin-card dl.refresh-timing-grid { grid-template-columns: 1fr; }
   .evaluation-grid { grid-template-columns: 1fr; }
   .section-heading { align-items: flex-start; flex-direction: column; }
 }

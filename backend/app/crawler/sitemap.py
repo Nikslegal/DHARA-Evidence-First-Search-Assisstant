@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -19,6 +20,12 @@ import xml.etree.ElementTree as ET
 import httpx
 
 from app.crawler.robots import RobotsDocument, evaluate_url_against_robots, fetch_robots_txt
+from app.crawler.transport import (
+    ResponseTooLargeError,
+    configured_response_limit,
+    read_response_bounded,
+    safe_transport_reason,
+)
 
 _ASSET_EXTENSIONS = (
     ".jpg",
@@ -462,9 +469,11 @@ def discover_sitemaps(
     request_delay_seconds: float = 0.25,
     max_sitemaps: int = 250,
     max_depth: int = 10,
+    max_response_bytes: int | None = None,
     client: httpx.Client | None = None,
 ) -> DiscoveryReport:
     """Fetch robots.txt and recursively inspect all declared sitemaps."""
+    max_response_bytes = configured_response_limit(max_response_bytes)
     parsed_base = urlsplit(base_url)
     base_host = (parsed_base.hostname or "").lower()
     effective_allowed_hosts = {h.lower() for h in (allowed_hosts or {base_host})}
@@ -488,6 +497,7 @@ def discover_sitemaps(
             timeout=timeout,
             client=active_client,
             allowed_hosts=effective_allowed_hosts,
+            max_response_bytes=max_response_bytes,
         )
         seed_sitemaps = list(robots_doc.sitemaps)
 
@@ -533,18 +543,17 @@ def discover_sitemaps(
             if sitemaps_processed and request_delay_seconds > 0:
                 time.sleep(request_delay_seconds)
 
+            response: httpx.Response | None = None
             try:
                 current_url = sitemap_url
                 redirect_hops = 0
                 while True:
-                    response = active_client.get(
-                        current_url,
-                        headers=headers,
-                        follow_redirects=False,
-                    )
+                    request = active_client.build_request("GET", current_url, headers=headers)
+                    response = active_client.send(request, stream=True, follow_redirects=False)
                     if response.is_redirect and "location" in response.headers:
                         redirect_hops += 1
                         if redirect_hops > 5:
+                            response.close()
                             skipped_sitemaps.append(
                                 {"url": sitemap_url, "reason": "too_many_redirects"}
                             )
@@ -556,6 +565,7 @@ def discover_sitemaps(
                         parts = urlsplit(next_url)
                         next_host = (parts.hostname or "").lower()
                         if parts.scheme.lower() != "https" or next_host not in effective_allowed_hosts:
+                            response.close()
                             skipped_sitemaps.append(
                                 {
                                     "url": sitemap_url,
@@ -565,6 +575,7 @@ def discover_sitemaps(
                             )
                             response = None
                             break
+                        response.close()
                         current_url = next_url
                         continue
                     break
@@ -587,6 +598,7 @@ def discover_sitemaps(
 
                 content_type = response.headers.get("content-type")
                 if not (200 <= response.status_code < 300):
+                    response.close()
                     sitemaps_processed.append(
                         ProcessedSitemapInfo(
                             url=sitemap_url,
@@ -604,7 +616,10 @@ def discover_sitemaps(
                     continue
 
                 xml_bytes, was_gzipped = decompress_if_gzip(
-                    response.content,
+                    read_response_bounded(
+                        response,
+                        max_response_bytes=max_response_bytes,
+                    ),
                     url=final_url,
                     content_type=content_type,
                 )
@@ -647,7 +662,18 @@ def discover_sitemaps(
                 else:
                     raw_entries.extend(entries)
 
-            except (httpx.HTTPError, ET.ParseError, ValueError, OSError) as exc:
+            except ResponseTooLargeError:
+                failure_reason = "response_too_large"
+            except httpx.HTTPError as exc:
+                failure_reason = safe_transport_reason(exc)
+            except (ET.ParseError, ValueError, OSError):
+                failure_reason = "invalid_sitemap"
+            else:
+                failure_reason = None
+            finally:
+                if response is not None:
+                    response.close()
+            if failure_reason is not None:
                 sitemaps_processed.append(
                     ProcessedSitemapInfo(
                         url=sitemap_url,
@@ -659,7 +685,7 @@ def discover_sitemaps(
                         child_sitemap_count=0,
                         content_type=None,
                         was_gzipped=False,
-                        error=f"{type(exc).__name__}: {exc}",
+                        error=failure_reason,
                     )
                 )
 
@@ -1044,15 +1070,74 @@ def _looks_like_login_gate(final_url: str, html_text: str) -> bool:
     return 'type="password"' in lowered or "type='password'" in lowered
 
 
+def _normalize_allowed_inventory_hosts(allowed_hosts: set[str] | None) -> set[str]:
+    """Require and normalize the explicit host policy used by inventory review."""
+    if not allowed_hosts:
+        raise ValueError("allowed_hosts must be explicitly configured")
+    normalized: set[str] = set()
+    for host in allowed_hosts:
+        candidate = host.strip().rstrip(".")
+        if not candidate:
+            continue
+        try:
+            normalized.add(candidate.encode("idna").decode("ascii").lower())
+        except UnicodeError:
+            continue
+    if not normalized:
+        raise ValueError("allowed_hosts must contain a valid hostname")
+    return normalized
+
+
+def _validate_inventory_review_url(
+    url: str,
+    *,
+    allowed_hosts: set[str],
+) -> tuple[bool, str]:
+    """Validate an inventory URL or redirect before issuing its HTTP request."""
+    try:
+        if any(ord(character) <= 0x20 or ord(character) == 0x7F for character in url) or "\\" in url:
+            return False, "invalid_url"
+        parts = urlsplit(url)
+        hostname = parts.hostname
+        port = parts.port
+        if (
+            parts.scheme.lower() != "https"
+            or not parts.netloc
+            or not hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.fragment
+            or port not in (None, 443)
+        ):
+            return False, "invalid_url"
+        normalized_host = hostname.rstrip(".").encode("idna").decode("ascii").lower()
+        if normalized_host not in allowed_hosts:
+            return False, "out_of_scope_domain"
+        try:
+            address = ipaddress.ip_address(normalized_host)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            return False, "non_public_ip_address"
+        return True, "permitted"
+    except (UnicodeError, ValueError):
+        return False, "invalid_url"
+
+
 def review_excluded_inventory_urls(
     inventory_csv_path: Path,
     *,
     user_agent: str = "DHARA-EvidenceBot/0.1 (+https://www.au.bank.in/)",
     timeout: float = 20.0,
     request_delay_seconds: float = 0.5,
+    max_response_bytes: int | None = None,
+    max_redirects: int = 5,
+    allowed_hosts: set[str] | None = None,
     client: httpx.Client | None = None,
 ) -> list[ExclusionReviewRow]:
     """Review excluded URLs from sitemap_inventory.csv without bypassing Cloudflare or hitting sensitive pages."""
+    max_response_bytes = configured_response_limit(max_response_bytes)
+    effective_hosts = _normalize_allowed_inventory_hosts(allowed_hosts)
     with inventory_csv_path.open("r", encoding="utf-8", newline="") as handle:
         excluded_rows = [
             row for row in csv.DictReader(handle) if row.get("eligible", "").lower() == "false"
@@ -1065,7 +1150,7 @@ def review_excluded_inventory_urls(
     owns_client = client is None
     active_client = client or httpx.Client(
         timeout=timeout,
-        follow_redirects=True,
+        follow_redirects=False,
         headers=headers,
     )
 
@@ -1077,7 +1162,27 @@ def review_excluded_inventory_urls(
             url = row["normalized_url"]
             original_reason = row.get("exclusion_reasons", "")
             robots_allowed = row.get("robots_allowed", "true").lower() == "true"
-            path_lower = urlsplit(url).path.lower().rstrip("/") or "/"
+            initial_ok, initial_reason = _validate_inventory_review_url(
+                url,
+                allowed_hosts=effective_hosts,
+            )
+            try:
+                path_lower = urlsplit(url).path.lower().rstrip("/") or "/"
+            except ValueError:
+                path_lower = ""
+
+            if not initial_ok:
+                reviews.append(
+                    ExclusionReviewRow(
+                        url=url,
+                        original_exclusion_reason=original_reason,
+                        robots_allowed=robots_allowed,
+                        public_page_check=initial_reason,
+                        final_decision="exclude",
+                        decision_reason=initial_reason,
+                    )
+                )
+                continue
 
             if not robots_allowed or "robots_disallowed" in original_reason:
                 reviews.append(
@@ -1123,10 +1228,31 @@ def review_excluded_inventory_urls(
             checked_live_count += 1
 
             slug_hint = _classify_support_slug_hint(path_lower)
+            resp: httpx.Response | None = None
             try:
-                resp = active_client.get(url, headers=headers)
+                current_url = url
+                redirect_hops = 0
+                while True:
+                    request = active_client.build_request("GET", current_url, headers=headers)
+                    resp = active_client.send(request, stream=True, follow_redirects=False)
+                    if not (resp.is_redirect and "location" in resp.headers):
+                        break
+                    redirect_hops += 1
+                    try:
+                        next_url = urljoin(current_url, resp.headers["location"])
+                        permitted, _reason = _validate_inventory_review_url(
+                            next_url,
+                            allowed_hosts=effective_hosts,
+                        )
+                        if redirect_hops > max_redirects or not permitted:
+                            raise ValueError("redirect_blocked")
+                    finally:
+                        resp.close()
+                    resp.close()
+                    current_url = next_url
                 cf_mitigated = resp.headers.get("cf-mitigated", "").lower()
                 if resp.status_code == 403 and cf_mitigated == "challenge":
+                    resp.close()
                     reviews.append(
                         ExclusionReviewRow(
                             url=url,
@@ -1138,8 +1264,12 @@ def review_excluded_inventory_urls(
                         )
                     )
                 elif 200 <= resp.status_code < 300:
-                    final_url = str(resp.url)
-                    if _looks_like_login_gate(final_url, resp.text):
+                    final_url = current_url
+                    response_text = read_response_bounded(
+                        resp,
+                        max_response_bytes=max_response_bytes,
+                    ).decode(resp.encoding or "utf-8", errors="replace")
+                    if _looks_like_login_gate(final_url, response_text):
                         reviews.append(
                             ExclusionReviewRow(
                                 url=url,
@@ -1162,6 +1292,7 @@ def review_excluded_inventory_urls(
                             )
                         )
                 else:
+                    resp.close()
                     reviews.append(
                         ExclusionReviewRow(
                             url=url,
@@ -1172,17 +1303,37 @@ def review_excluded_inventory_urls(
                             decision_reason=f"uncertain_http_{resp.status_code}_{slug_hint}",
                         )
                     )
-            except httpx.HTTPError as exc:
+            except ResponseTooLargeError:
                 reviews.append(
                     ExclusionReviewRow(
                         url=url,
                         original_exclusion_reason=original_reason,
                         robots_allowed=robots_allowed,
-                        public_page_check=f"error_{type(exc).__name__}",
+                        public_page_check="response_too_large",
+                        final_decision="exclude",
+                        decision_reason="response_too_large",
+                    )
+                )
+            except (httpx.HTTPError, ValueError) as exc:
+                reviews.append(
+                    ExclusionReviewRow(
+                        url=url,
+                        original_exclusion_reason=original_reason,
+                        robots_allowed=robots_allowed,
+                        public_page_check=(
+                            "redirect_blocked"
+                            if str(exc) == "redirect_blocked"
+                            else safe_transport_reason(exc)
+                            if isinstance(exc, httpx.HTTPError)
+                            else "invalid_response"
+                        ),
                         final_decision="exclude",
                         decision_reason=f"uncertain_fetch_error_{slug_hint}",
                     )
                 )
+            finally:
+                if resp is not None:
+                    resp.close()
     finally:
         if owns_client:
             active_client.close()

@@ -8,6 +8,13 @@ from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
 
+from app.crawler.transport import (
+    ResponseTooLargeError,
+    configured_response_limit,
+    read_response_bounded,
+    safe_transport_reason,
+)
+
 
 @dataclass(frozen=True)
 class RobotsRule:
@@ -289,8 +296,10 @@ def fetch_robots_txt(
     timeout: float = 20.0,
     client: httpx.Client | None = None,
     allowed_hosts: set[str] | None = None,
+    max_response_bytes: int | None = None,
 ) -> RobotsDocument:
     """Fetch and parse a robots.txt resource using httpx."""
+    max_response_bytes = configured_response_limit(max_response_bytes)
     headers = {
         "User-Agent": user_agent,
         "Accept": "text/plain,text/*;q=0.9,*/*;q=0.1",
@@ -301,20 +310,19 @@ def fetch_robots_txt(
         follow_redirects=False,
         headers=headers,
     )
+    response: httpx.Response | None = None
     try:
         initial_host = (urlsplit(robots_url).hostname or "").lower()
         effective_hosts = allowed_hosts or ({initial_host} if initial_host else set())
         current_url = robots_url
         redirect_hops = 0
         while True:
-            response = active_client.get(
-                current_url,
-                headers=headers,
-                follow_redirects=False,
-            )
+            request = active_client.build_request("GET", current_url, headers=headers)
+            response = active_client.send(request, stream=True, follow_redirects=False)
             if response.is_redirect and "location" in response.headers:
                 redirect_hops += 1
                 if redirect_hops > 5:
+                    response.close()
                     return RobotsDocument(
                         source_url=robots_url,
                         final_url=current_url,
@@ -327,6 +335,7 @@ def fetch_robots_txt(
                 parts = urlsplit(next_url)
                 next_host = (parts.hostname or "").lower()
                 if parts.scheme.lower() != "https" or next_host not in effective_hosts:
+                    response.close()
                     return RobotsDocument(
                         source_url=robots_url,
                         final_url=next_url,
@@ -335,18 +344,24 @@ def fetch_robots_txt(
                         raw_text="",
                         error="redirect_blocked",
                     )
+                response.close()
                 current_url = next_url
                 continue
             break
         content_type = response.headers.get("content-type")
         if 200 <= response.status_code < 300:
+            raw_body = read_response_bounded(
+                response,
+                max_response_bytes=max_response_bytes,
+            )
             return parse_robots_txt(
-                response.text,
+                raw_body.decode(response.encoding or "utf-8", errors="replace"),
                 source_url=robots_url,
                 final_url=current_url,
                 status_code=response.status_code,
                 content_type=content_type,
             )
+        response.close()
         return RobotsDocument(
             source_url=robots_url,
             final_url=current_url,
@@ -355,6 +370,15 @@ def fetch_robots_txt(
             raw_text="",
             error=None if response.status_code in (404, 410) else f"HTTP {response.status_code}",
         )
+    except ResponseTooLargeError:
+        return RobotsDocument(
+            source_url=robots_url,
+            final_url=robots_url,
+            status_code=None,
+            content_type=None,
+            raw_text="",
+            error="response_too_large",
+        )
     except httpx.HTTPError as exc:
         return RobotsDocument(
             source_url=robots_url,
@@ -362,8 +386,19 @@ def fetch_robots_txt(
             status_code=None,
             content_type=None,
             raw_text="",
-            error=f"{type(exc).__name__}: {exc}",
+            error=safe_transport_reason(exc),
+        )
+    except (UnicodeError, ValueError):
+        return RobotsDocument(
+            source_url=robots_url,
+            final_url=robots_url,
+            status_code=None,
+            content_type=None,
+            raw_text="",
+            error="invalid_redirect_url",
         )
     finally:
+        if response is not None:
+            response.close()
         if owns_client:
             active_client.close()

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path as FilePath
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select, text
 
 from app.api.dependencies import require_admin
 from app.database.session import create_sqlite_engine, create_session_factory
@@ -22,37 +23,186 @@ from app.schemas.admin import (
     CrawlStats,
     FailureSummary,
     IndexStats,
+    PostgreSQLMonitoringStats,
     RefreshJob,
     RefreshRequest,
 )
 from app.services.admin_refresh import (
     DuplicateRefreshJobError,
     PublishingDisabledError,
+    RefreshHistoryPersistenceError,
 )
+from app.retrieval.vector_backfill import _validate_embedding_json
+from app.services.admin_postgresql_monitoring import monitor_postgresql
 
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(require_admin)])
 logger = logging.getLogger(__name__)
 
+_SQLITE_REQUIRED_COLUMNS = {
+    "crawl_urls": {"normalized_url", "status", "status_reason"},
+    "crawled_documents": {
+        "id",
+        "normalized_url",
+        "content_sha256",
+        "extracted_text",
+    },
+    "document_chunks": {
+        "id",
+        "document_id",
+        "content_sha256",
+        "embedding_model",
+        "embedding_dim",
+        "embedding_json",
+    },
+    "crawl_checkpoints": {"status", "updated_at"},
+}
 
-def _sqlite_session(request: Request):
-    db_path = FilePath(request.app.state.admin_settings.crawler_sqlite_path)
-    if not db_path.exists():
-        return None
-    engine = create_sqlite_engine(db_path)
-    return engine, create_session_factory(engine)
+_SAFE_CRAWL_FAILURE_REASONS = {
+    "timeout",
+    "connection_failed",
+    "invalid_response",
+    "invalid_redirect_url",
+    "response_too_large",
+    "transport_error",
+    "extraction_failed",
+    "too_many_redirects",
+    "out_of_scope_domain",
+    "out_of_scope_sitemap_domain",
+    "authenticated_or_private_scope",
+    "non_document_asset",
+    "non_public_host",
+    "non_public_ip_address",
+    "invalid_scheme",
+    "robots_disallowed",
+    "http_403_cf_mitigated_challenge",
+}
+
+
+def _safe_crawl_failure_reason(reason: str | None) -> str:
+    """Keep admin summaries to known categories, including for legacy crawl rows."""
+    if not reason:
+        return "unknown"
+    if reason in _SAFE_CRAWL_FAILURE_REASONS:
+        return reason
+    if re.fullmatch(r"http_[1-5][0-9]{2}(?:_retries_exhausted)?", reason):
+        return reason
+    if reason.startswith("redirect_blocked:"):
+        detail = reason.partition(":")[2]
+        if detail in {
+            "invalid_redirect_url",
+            "invalid_scheme",
+            "non_public_host",
+            "non_public_ip_address",
+        }:
+            return reason
+        return "redirect_blocked"
+    return "other_failure"
+
+
+def _sqlite_resource(request: Request):
+    configured_path = request.app.state.admin_settings.crawler_sqlite_path.strip()
+    if not configured_path:
+        return "not_configured", None
+
+    db_path = FilePath(configured_path)
+    if not db_path.is_file():
+        return "unavailable", None
+
+    engine = None
+    try:
+        engine = create_sqlite_engine(db_path)
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except Exception as exc:
+        if engine is not None:
+            engine.dispose()
+        logger.error(
+            "Admin SQLite connection probe failed (exception_type=%s)",
+            type(exc).__name__,
+        )
+        return "not_connected", None
+
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        missing_tables = set(_SQLITE_REQUIRED_COLUMNS) - tables
+        missing_columns = {
+            table: columns - {column["name"] for column in inspector.get_columns(table)}
+            for table, columns in _SQLITE_REQUIRED_COLUMNS.items()
+            if table in tables
+        }
+        missing_columns = {
+            table: columns for table, columns in missing_columns.items() if columns
+        }
+        if missing_tables or missing_columns:
+            logger.warning(
+                "Admin SQLite schema is unavailable (missing_tables=%s, missing_columns=%s)",
+                sorted(missing_tables),
+                {table: sorted(columns) for table, columns in missing_columns.items()},
+            )
+            engine.dispose()
+            return "unavailable", None
+    except Exception as exc:
+        engine.dispose()
+        logger.error(
+            "Admin SQLite schema inspection failed (exception_type=%s)",
+            type(exc).__name__,
+        )
+        return "unavailable", None
+
+    return "connected", (engine, create_session_factory(engine))
+
+
+def _unavailable_crawl_stats() -> CrawlStats:
+    return CrawlStats(
+        total_discovered_urls=None,
+        successful_urls=None,
+        failed_urls=None,
+        skipped_urls=None,
+        pending_urls=None,
+        http_failure_summaries=(),
+        last_crawl_timestamp=None,
+        last_successful_crawl_timestamp=None,
+    )
+
+
+def _unavailable_index_stats(request: Request, availability: str) -> IndexStats:
+    settings = request.app.state.admin_settings
+    legacy_status = {
+        "not_configured": "not_configured",
+        "not_connected": "not_connected",
+        "unavailable": "unavailable",
+    }.get(availability, "unavailable")
+    return IndexStats(
+        documents_scanned=None,
+        documents_indexed=None,
+        documents_reindexed=None,
+        empty_documents=None,
+        total_chunks=None,
+        embedding_status=legacy_status,
+        embedding_metrics_status=availability,
+        configured_embedding_model=settings.planned_embedding_model,
+        configured_embedding_dimension=settings.planned_embedding_dim,
+        embedding_model_version=None,
+        eligible_chunks=None,
+        valid_embedded_chunks=None,
+        missing_or_invalid_embeddings=None,
+        embedding_coverage_percent=None,
+        observed_embedding_model_ids=None,
+        observed_embedding_dimensions=None,
+        indexing_timestamp=None,
+    )
 
 
 @router.get("/health", response_model=AdminHealth)
 async def admin_health(request: Request) -> AdminHealth:
-    sqlite_status = "not_configured"
-    sqlite_resource = _sqlite_session(request)
+    sqlite_status, sqlite_resource = _sqlite_resource(request)
     if sqlite_resource is not None:
         engine, factory = sqlite_resource
         try:
             with factory() as session:
                 session.execute(select(func.count()).select_from(CrawlUrlState))
-            sqlite_status = "connected"
         except Exception:
             logger.exception("Admin SQLite health check failed")
             sqlite_status = "not_connected"
@@ -82,17 +232,9 @@ async def admin_health(request: Request) -> AdminHealth:
 
 @router.get("/crawl/stats", response_model=CrawlStats)
 async def crawl_stats(request: Request) -> CrawlStats:
-    resource = _sqlite_session(request)
+    availability, resource = _sqlite_resource(request)
     if resource is None:
-        return CrawlStats(
-            total_discovered_urls=0,
-            successful_urls=0,
-            failed_urls=0,
-            skipped_urls=0,
-            pending_urls=0,
-            http_failure_summaries=(),
-            last_crawl_timestamp=None,
-        )
+        return _unavailable_crawl_stats()
 
     engine, factory = resource
     try:
@@ -121,9 +263,19 @@ async def crawl_stats(request: Request) -> CrawlStats:
                 .order_by(CrawlRunCheckpoint.updated_at.desc())
                 .limit(1)
             )
+            successful_checkpoint_time = session.scalar(
+                select(CrawlRunCheckpoint.updated_at)
+                .where(CrawlRunCheckpoint.status == "completed_successfully")
+                .order_by(CrawlRunCheckpoint.updated_at.desc())
+                .limit(1)
+            )
+        safe_failures: dict[str, int] = {}
+        for reason, count in failures:
+            safe_reason = _safe_crawl_failure_reason(reason)
+            safe_failures[safe_reason] = safe_failures.get(safe_reason, 0) + count
         summaries = tuple(
-            FailureSummary(reason=reason or "unknown", count=count)
-            for reason, count in failures
+            FailureSummary(reason=reason, count=count)
+            for reason, count in safe_failures.items()
         )
         return CrawlStats(
             total_discovered_urls=total,
@@ -133,6 +285,7 @@ async def crawl_stats(request: Request) -> CrawlStats:
             pending_urls=pending,
             http_failure_summaries=summaries,
             last_crawl_timestamp=checkpoint.updated_at if checkpoint else None,
+            last_successful_crawl_timestamp=successful_checkpoint_time,
         )
     except Exception:
         logger.exception("Admin crawl monitoring failed")
@@ -146,51 +299,100 @@ async def crawl_stats(request: Request) -> CrawlStats:
 
 @router.get("/index/stats", response_model=IndexStats)
 async def index_stats(request: Request) -> IndexStats:
-    resource = _sqlite_session(request)
+    availability, resource = _sqlite_resource(request)
     if resource is None:
-        return IndexStats(
-            documents_scanned=0,
-            documents_indexed=0,
-            documents_reindexed=0,
-            empty_documents=0,
-            total_chunks=0,
-            embedding_status="not_configured",
-            indexing_timestamp=None,
-        )
+        return _unavailable_index_stats(request, availability)
 
     engine, factory = resource
     try:
+        settings = request.app.state.admin_settings
         with factory() as session:
             documents = session.scalar(select(func.count()).select_from(CrawledDocument)) or 0
+            indexed_documents = session.scalar(
+                select(func.count(func.distinct(CrawledDocument.id)))
+                .select_from(CrawledDocument)
+                .join(
+                    CrawlUrlState,
+                    CrawlUrlState.normalized_url == CrawledDocument.normalized_url,
+                )
+                .join(
+                    DocumentChunk,
+                    DocumentChunk.document_id == CrawledDocument.id,
+                )
+                .where(
+                    CrawlUrlState.status == "success",
+                    DocumentChunk.content_sha256 == CrawledDocument.content_sha256,
+                )
+            ) or 0
             chunks = session.scalar(select(func.count()).select_from(DocumentChunk)) or 0
             empty_documents = session.scalar(
                 select(func.count())
                 .select_from(CrawledDocument)
                 .where(CrawledDocument.extracted_text == "")
             ) or 0
-            embedded_chunks = session.scalar(
-                select(func.count())
-                .select_from(DocumentChunk)
-                .where(DocumentChunk.embedding_json.is_not(None))
-            ) or 0
-            latest_checkpoint = session.scalar(
-                select(CrawlRunCheckpoint)
-                .order_by(CrawlRunCheckpoint.updated_at.desc())
-                .limit(1)
+            eligible_embedding_rows = session.execute(
+                select(
+                    DocumentChunk.embedding_model,
+                    DocumentChunk.embedding_dim,
+                    DocumentChunk.embedding_json,
+                )
+                .join(
+                    CrawledDocument,
+                    DocumentChunk.document_id == CrawledDocument.id,
+                )
+                .join(
+                    CrawlUrlState,
+                    CrawlUrlState.normalized_url == CrawledDocument.normalized_url,
+                )
+                .where(
+                    CrawlUrlState.status == "success",
+                    DocumentChunk.content_sha256 == CrawledDocument.content_sha256,
+                )
+            ).all()
+
+        valid_embedded_chunks = 0
+        observed_models: set[str] = set()
+        observed_dimensions: set[int] = set()
+        for model_id, dimension, embedding_json in eligible_embedding_rows:
+            if model_id is not None:
+                observed_models.add(model_id)
+            if dimension is not None:
+                observed_dimensions.add(dimension)
+            vector, _reason = _validate_embedding_json(
+                embedding_json,
+                embedding_model=model_id,
+                embedding_dim=dimension,
+                expected_model=settings.planned_embedding_model,
+                expected_dimension=settings.planned_embedding_dim,
             )
-        embedding_status = (
-            "connected" if embedded_chunks > 0 and embedded_chunks == chunks
-            else "unavailable" if chunks == 0
-            else "not_connected"
+            if vector is not None:
+                valid_embedded_chunks += 1
+
+        eligible_chunks = len(eligible_embedding_rows)
+        missing_or_invalid_embeddings = eligible_chunks - valid_embedded_chunks
+        coverage = (
+            valid_embedded_chunks / eligible_chunks * 100
+            if eligible_chunks
+            else None
         )
         return IndexStats(
             documents_scanned=documents,
-            documents_indexed=documents,
-            documents_reindexed=0,
+            documents_indexed=indexed_documents,
+            documents_reindexed=None,
             empty_documents=empty_documents,
             total_chunks=chunks,
-            embedding_status=embedding_status,
-            indexing_timestamp=latest_checkpoint.updated_at if latest_checkpoint else None,
+            embedding_status="connected",
+            embedding_metrics_status="available",
+            configured_embedding_model=settings.planned_embedding_model,
+            configured_embedding_dimension=settings.planned_embedding_dim,
+            embedding_model_version=None,
+            eligible_chunks=eligible_chunks,
+            valid_embedded_chunks=valid_embedded_chunks,
+            missing_or_invalid_embeddings=missing_or_invalid_embeddings,
+            embedding_coverage_percent=coverage,
+            observed_embedding_model_ids=tuple(sorted(observed_models)),
+            observed_embedding_dimensions=tuple(sorted(observed_dimensions)),
+            indexing_timestamp=None,
         )
     except Exception:
         logger.exception("Admin index monitoring failed")
@@ -204,7 +406,13 @@ async def index_stats(request: Request) -> IndexStats:
 
 @router.get("/refresh/history", response_model=tuple[RefreshJob, ...])
 async def refresh_history(request: Request) -> tuple[RefreshJob, ...]:
-    return request.app.state.admin_refresh.history()
+    try:
+        return request.app.state.admin_refresh.history()
+    except RefreshHistoryPersistenceError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Refresh history is temporarily unavailable.",
+        ) from None
 
 
 @router.get("/refresh/{job_id}", response_model=RefreshJob)
@@ -218,6 +426,11 @@ async def refresh_status(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Refresh job was not found.",
+        ) from None
+    except RefreshHistoryPersistenceError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Refresh history is temporarily unavailable.",
         ) from None
 
 
@@ -241,6 +454,11 @@ async def start_refresh(payload: RefreshRequest, request: Request) -> RefreshJob
             status_code=status.HTTP_409_CONFLICT,
             detail="A refresh job is already running.",
         ) from None
+    except RefreshHistoryPersistenceError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Refresh history is unavailable; the job was not started.",
+        ) from None
     except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -259,19 +477,78 @@ async def start_refresh(payload: RefreshRequest, request: Request) -> RefreshJob
 
 @router.get("/overview", response_model=AdminOverview)
 async def admin_overview(request: Request) -> AdminOverview:
-    health = await admin_health(request)
+    sqlite_status, sqlite_resource = _sqlite_resource(request)
+    if sqlite_resource is not None:
+        engine, factory = sqlite_resource
+        try:
+            with factory() as session:
+                session.execute(select(func.count()).select_from(CrawlUrlState))
+        except Exception as exc:
+            logger.error(
+                "Admin SQLite health check failed (exception_type=%s)", type(exc).__name__
+            )
+            sqlite_status = "not_connected"
+        finally:
+            engine.dispose()
+    postgres_monitoring = monitor_postgresql(
+        request.app.state.database_runtime,
+        request.app.state.admin_settings,
+    )
+    health = AdminHealth(
+        api="connected",
+        sqlite_crawl_store=sqlite_status,
+        postgresql=postgres_monitoring.connection_status,
+    )
     crawl = await crawl_stats(request)
     index = await index_stats(request)
     manager = request.app.state.admin_refresh
+    try:
+        current_job = manager.active()
+        refresh_history = manager.history()
+    except RefreshHistoryPersistenceError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Refresh history is temporarily unavailable.",
+        ) from None
     return AdminOverview(
         health=health,
         crawl=crawl,
         index=index,
+        postgresql_publishing=PostgreSQLMonitoringStats(
+            connection_status=postgres_monitoring.connection_status,
+            metrics_status=postgres_monitoring.metrics_status,
+            published_documents=postgres_monitoring.published_documents,
+            published_chunks=postgres_monitoring.published_chunks,
+            valid_embeddings=postgres_monitoring.valid_embeddings,
+            missing_or_incompatible_embeddings=(
+                postgres_monitoring.missing_or_incompatible_embeddings
+            ),
+            embedding_coverage_percent=postgres_monitoring.embedding_coverage_percent,
+            configured_embedding_model_id=(
+                postgres_monitoring.configured_embedding_model_id
+            ),
+            configured_embedding_dimension=(
+                postgres_monitoring.configured_embedding_dimension
+            ),
+            observed_embedding_model_ids=postgres_monitoring.observed_embedding_model_ids,
+            observed_embedding_dimensions=postgres_monitoring.observed_embedding_dimensions,
+        ),
         total_documents=index.documents_scanned,
         total_chunks=index.total_chunks,
-        current_refresh_job=manager.active(),
-        last_successful_crawl=crawl.last_crawl_timestamp,
+        current_refresh_job=current_job,
+        last_successful_crawl=crawl.last_successful_crawl_timestamp,
         last_successful_indexing=index.indexing_timestamp,
+        last_successful_refresh_indexing=max(
+            (
+                stage.completed_at
+                for job in refresh_history
+                for stage in job.stages
+                if stage.name == "index"
+                and stage.status in {"completed", "completed_with_warnings"}
+                and stage.completed_at is not None
+            ),
+            default=None,
+        ),
         last_successful_publishing=None,
         recent_failures=crawl.http_failure_summaries,
     )

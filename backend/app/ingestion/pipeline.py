@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.crawler.fetcher import PerHostRateLimiter, fetch_url
 from app.crawler.robots import RobotsDocument, fetch_robots_txt, parse_robots_txt
 from app.crawler.sitemap import classify_url, evaluate_url_scope, normalize_url
+from app.crawler.transport import configured_response_limit
 from app.database.session import create_session_factory, create_sqlite_engine, init_db
 from app.extraction.html_extractor import extract_html_content
 from app.extraction.pdf_extractor import extract_pdf_content
@@ -31,9 +32,11 @@ def load_robots_for_crawl(
     robots_file: Path | None = None,
     fetch_robots: bool = True,
     timeout: float = 20.0,
+    max_response_bytes: int | None = None,
     client: httpx.Client | None = None,
 ) -> RobotsDocument:
     """Load robots.txt from a local file or live endpoint before crawling."""
+    max_response_bytes = configured_response_limit(max_response_bytes)
     if robots_file is not None and robots_file.is_file():
         return parse_robots_txt(
             robots_file.read_text(encoding="utf-8"),
@@ -49,6 +52,7 @@ def load_robots_for_crawl(
             user_agent=user_agent,
             timeout=timeout,
             client=client,
+            max_response_bytes=max_response_bytes,
         )
 
     return RobotsDocument(
@@ -298,6 +302,7 @@ def run_crawl_pipeline(
     limit: int | None = None,
     batch_size: int = 25,
     timeout_seconds: float = 20.0,
+    max_response_bytes: int | None = None,
     request_delay_seconds: float = 0.75,
     max_retries: int = 3,
     backoff_base_seconds: float = 1.0,
@@ -311,6 +316,7 @@ def run_crawl_pipeline(
     """Execute smoke, full, or resume crawling with per-batch SQLite checkpointing."""
     if mode not in {"smoke", "full", "resume"}:
         raise ValueError(f"Unsupported crawl mode: {mode}")
+    max_response_bytes = configured_response_limit(max_response_bytes)
 
     effective_allowed_hosts = {h.lower() for h in (allowed_hosts or {"www.au.bank.in", "au.bank.in"})}
     effective_sleep = sleep_fn if sleep_fn is not None else __import__("time").sleep
@@ -334,6 +340,7 @@ def run_crawl_pipeline(
             fetch_robots=fetch_robots,
             timeout=timeout_seconds,
             client=active_client,
+            max_response_bytes=max_response_bytes,
         )
 
         rate_limiter = PerHostRateLimiter(
@@ -415,6 +422,7 @@ def run_crawl_pipeline(
                         max_retries=max_retries,
                         backoff_base_seconds=backoff_base_seconds,
                         max_retry_after_seconds=max_retry_after_seconds,
+                        max_response_bytes=max_response_bytes,
                         etag=url_state.etag,
                         last_modified_header=url_state.last_modified_header,
                         sleep_fn=effective_sleep,
@@ -486,8 +494,9 @@ def run_crawl_pipeline(
                             url_state.etag = fetch_res.etag
                             url_state.last_modified_header = fetch_res.last_modified_header
                             checkpoint.success_count += 1
-                        except Exception as exc:
-                            reason = f"extraction_error:{type(exc).__name__}: {exc}"
+                        except Exception:
+                            # Exception text may contain document content or local paths.
+                            reason = "extraction_failed"
                             url_state.status = "failed"
                             url_state.status_reason = reason
                             failure_reasons[reason] += 1

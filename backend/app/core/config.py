@@ -3,7 +3,7 @@
 from functools import lru_cache
 from urllib.parse import urlsplit
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     crawler_user_agent: str = "DHARA-EvidenceBot/0.1 (+https://www.au.bank.in/)"
     crawler_allowed_hosts: tuple[str, ...] = ("www.au.bank.in", "au.bank.in")
     crawler_timeout_seconds: float = 20.0
+    crawler_max_response_bytes: int = Field(default=25 * 1024 * 1024, gt=0)
     crawler_request_delay_seconds: float = 0.75
     crawler_max_sitemaps: int = 250
     crawler_max_sitemap_depth: int = 10

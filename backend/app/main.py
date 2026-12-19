@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import inspect
+import logging
 from typing import AsyncIterator
 
 from fastapi import FastAPI
@@ -20,7 +21,14 @@ from app.database.session import (
     verify_database_connection,
 )
 from app.services.chat import ChatService
-from app.services.admin_refresh import AdminRefreshManager
+from app.services.admin_refresh import (
+    AdminRefreshManager,
+    RefreshHistoryPersistenceError,
+)
+from app.security.headers import SecurityHeadersMiddleware, unhandled_error_response
+
+
+logger = logging.getLogger(__name__)
 
 
 async def _close_service(service: object) -> None:
@@ -70,7 +78,16 @@ def create_app(
             _app.state.database_runtime = database_runtime
             _app.state.admin_settings = configured
             _app.state.admin_bearer_token = configured.admin_bearer_token
-            _app.state.admin_refresh = AdminRefreshManager(configured, database_runtime)
+            admin_refresh = AdminRefreshManager(configured, database_runtime)
+            try:
+                admin_refresh.initialize_history()
+            except RefreshHistoryPersistenceError as exc:
+                logger.error(
+                    "Admin refresh history could not be initialized "
+                    "(exception_type=%s)",
+                    type(exc).__name__,
+                )
+            _app.state.admin_refresh = admin_refresh
             active_service = (
                 service if service is not None else ChatService(database=database_runtime)
             )
@@ -114,6 +131,8 @@ def create_app(
         allow_methods=["GET", "POST"],
         allow_headers=["Accept", "Authorization", "Content-Type"],
     )
+    application.add_middleware(SecurityHeadersMiddleware)
+    application.add_exception_handler(Exception, unhandled_error_response)
     return application
 
 

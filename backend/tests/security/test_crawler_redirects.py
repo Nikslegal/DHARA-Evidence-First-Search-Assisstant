@@ -95,7 +95,7 @@ def test_unsupported_or_malformed_redirect_urls_are_never_requested(
         )
 
     assert result.outcome in {"skipped", "failed"}
-    assert result.reason == "invalid_redirect_url" or result.reason.startswith(
+    assert result.reason in {"invalid_redirect_url", "invalid_response"} or result.reason.startswith(
         "redirect_blocked:"
     )
     assert target not in result.reason

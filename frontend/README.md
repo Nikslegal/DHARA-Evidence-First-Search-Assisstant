@@ -2,7 +2,9 @@
 
 React, TypeScript, and Vite client for the AU Bank conversational search assistant.
 
-The frontend is independent of the backend. It will own the conversation interface. API access, page composition, and shared types stay in separate folders:
+The frontend owns the conversation interface and communicates with the backend
+through its configured API base URL. API access, page composition, and shared
+types stay in separate folders:
 
 | Folder | Responsibility |
 | --- | --- |
@@ -15,7 +17,10 @@ The frontend is independent of the backend. It will own the conversation interfa
 | `src/types` | Shared TypeScript types |
 | `src/utils` | Small shared helpers |
 
-`package.json` declares React, TypeScript, Vite, and the `dev`, `build`, and `preview` scripts. Dependencies are not installed in this scaffold. UI source and the Vite config files are not added yet, so those scripts become usable once that shell exists.
+The React application and Vite configuration are present. From this directory,
+install the locked dependencies with `npm install`, then use `npm run dev` to
+start the local frontend or `npm run build` to create a production bundle.
+`npm test` runs the frontend's offline Node.js tests.
 
 ## Local setup
 
@@ -25,4 +30,12 @@ Use Node.js 20 or newer. From `frontend/`, install when you are ready to develop
 npm install
 ```
 
-The API base URL placeholder is `VITE_API_BASE_URL` in the repository-root `.env.example`. Point the Vite environment directory at that file when the frontend config is added.
+Vite loads environment values from the repository root (see `envDir` in
+`vite.config.ts`). Set `VITE_API_BASE_URL` there to the backend base URL; the
+repository example uses `http://127.0.0.1:8000`. The backend must allow the
+frontend's origin in `API_CORS_ORIGINS`. For the complete backend, database,
+and frontend startup sequence, see the root [Quick start](../README.md#quick-start).
+
+Chat responses depend on an available backend, a populated retrieval corpus,
+the local E5 model files, and the configured Ollama model. With no relevant
+verified evidence, DHARA should abstain.

@@ -483,7 +483,11 @@ def test_exclusion_review_promotes_verified_public_and_keeps_uncertain_excluded(
         return_value=httpx.Response(403, headers={"cf-mitigated": "challenge"}, text="Just a moment...")
     )
 
-    reviews = review_excluded_inventory_urls(inv_csv, request_delay_seconds=0.0)
+    reviews = review_excluded_inventory_urls(
+        inv_csv,
+        request_delay_seconds=0.0,
+        allowed_hosts={"www.au.bank.in"},
+    )
     assert len(reviews) == 4
     by_url = {r.url: r for r in reviews}
     assert by_url["https://www.au.bank.in/sample-homepage"].final_decision == "exclude"

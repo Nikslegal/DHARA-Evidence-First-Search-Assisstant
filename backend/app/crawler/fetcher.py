@@ -14,6 +14,12 @@ import httpx
 
 from app.crawler.robots import RobotsDocument
 from app.crawler.sitemap import classify_url, evaluate_url_scope, normalize_url
+from app.crawler.transport import (
+    ResponseTooLargeError,
+    configured_response_limit,
+    read_response_bounded,
+    safe_transport_reason,
+)
 from app.schemas.crawl import FetchResult
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -156,11 +162,13 @@ def fetch_url(
     backoff_base_seconds: float = 1.0,
     max_retry_after_seconds: float = 60.0,
     max_redirects: int = 5,
+    max_response_bytes: int | None = None,
     etag: str | None = None,
     last_modified_header: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> FetchResult:
     """Politely fetch a single permitted URL with safe redirects, 429 Retry-After, and SHA-256."""
+    max_response_bytes = configured_response_limit(max_response_bytes)
     norm_requested = normalize_url(url)
     permitted, reason = _check_url_permitted(
         norm_requested,
@@ -200,15 +208,13 @@ def fetch_url(
                 if rate_limiter is not None:
                     rate_limiter.wait_for_host(host)
 
-                response = client.get(
-                    current_url,
-                    headers=headers,
-                    follow_redirects=False,
-                )
+                request = client.build_request("GET", current_url, headers=headers)
+                response = client.send(request, stream=True, follow_redirects=False)
 
                 if response.is_redirect and "location" in response.headers:
                     redirect_hops += 1
                     if redirect_hops > max_redirects:
+                        response.close()
                         return FetchResult(
                             requested_url=norm_requested,
                             final_url=current_url,
@@ -224,6 +230,7 @@ def fetch_url(
                         response.headers["location"],
                     )
                     if next_url is None:
+                        response.close()
                         return FetchResult(
                             requested_url=norm_requested,
                             final_url=current_url,
@@ -243,6 +250,7 @@ def fetch_url(
                     except (UnicodeError, ValueError):
                         next_ok, next_reason = False, "invalid_redirect_url"
                     if not next_ok:
+                        response.close()
                         return FetchResult(
                             requested_url=norm_requested,
                             final_url=next_url,
@@ -252,6 +260,7 @@ def fetch_url(
                             retry_count=retries_used,
                             fetched_at=datetime.now(timezone.utc),
                         )
+                    response.close()
                     current_url = next_url
                     continue
                 break
@@ -260,6 +269,7 @@ def fetch_url(
             content_type = response.headers.get("content-type")
 
             if response.status_code == 304:
+                response.close()
                 return FetchResult(
                     requested_url=norm_requested,
                     final_url=current_url,
@@ -278,6 +288,7 @@ def fetch_url(
                 fail_reason = (
                     "http_403_cf_mitigated_challenge" if cf_mitigated == "challenge" else "http_403"
                 )
+                response.close()
                 return FetchResult(
                     requested_url=norm_requested,
                     final_url=current_url,
@@ -308,8 +319,10 @@ def fetch_url(
                     retries_used += 1
                     if wait_seconds > 0:
                         sleep_fn(wait_seconds)
+                    response.close()
                     continue
 
+                response.close()
                 return FetchResult(
                     requested_url=norm_requested,
                     final_url=current_url,
@@ -322,6 +335,7 @@ def fetch_url(
                 )
 
             if not (200 <= response.status_code < 300):
+                response.close()
                 return FetchResult(
                     requested_url=norm_requested,
                     final_url=current_url,
@@ -333,7 +347,11 @@ def fetch_url(
                     fetched_at=fetched_at,
                 )
 
-            raw_bytes = response.content
+            content_type = response.headers.get("content-type")
+            raw_bytes = read_response_bounded(
+                response,
+                max_response_bytes=max_response_bytes,
+            )
             content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             return FetchResult(
                 requested_url=norm_requested,
@@ -359,15 +377,22 @@ def fetch_url(
                 retry_count=retries_used,
                 fetched_at=datetime.now(timezone.utc),
             )
+        except ResponseTooLargeError:
+            return FetchResult(
+                requested_url=norm_requested,
+                final_url=current_url,
+                outcome="failed",
+                reason="response_too_large",
+                retry_count=retries_used,
+                fetched_at=datetime.now(timezone.utc),
+            )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
-            if isinstance(exc, httpx.RemoteProtocolError) and str(exc).startswith(
-                "Invalid URL in location header:"
-            ):
+            if isinstance(exc, httpx.RemoteProtocolError):
                 return FetchResult(
                     requested_url=norm_requested,
                     final_url=current_url,
                     outcome="failed",
-                    reason="invalid_redirect_url",
+                    reason="invalid_response",
                     retry_count=retries_used,
                     fetched_at=datetime.now(timezone.utc),
                 )
@@ -383,7 +408,16 @@ def fetch_url(
                 requested_url=norm_requested,
                 final_url=current_url,
                 outcome="failed",
-                reason=f"{type(exc).__name__}: {exc}",
+                reason=safe_transport_reason(exc),
+                retry_count=retries_used,
+                fetched_at=datetime.now(timezone.utc),
+            )
+        except httpx.HTTPError as exc:
+            return FetchResult(
+                requested_url=norm_requested,
+                final_url=current_url,
+                outcome="failed",
+                reason=safe_transport_reason(exc),
                 retry_count=retries_used,
                 fetched_at=datetime.now(timezone.utc),
             )

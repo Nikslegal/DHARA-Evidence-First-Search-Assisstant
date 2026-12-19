@@ -55,8 +55,10 @@ _ELIGIBILITY_INTENT_TERMS = frozenset({
 })
 _FOLLOW_UP_RE = re.compile(
     r"^\s*(?:(?:and\s+)?(?:what|how)\s+about\b"
+    r"|(?:and\s+)?(?:what\s+is|what\s+are)\s+(?:its|their|that|those)\b"
     r"|(?:and\s+)?(?:the\s+)?same\s+(?:for|with|as)\b"
-    r"|(?:and\s+)?(?:for|with|about)\s+(?:it|that|those|these|they|them|there|their)\b)",
+    r"|(?:and\s+)?(?:for|with|about)\s+(?:it|that|those|these|they|them|there|their)\b"
+    r"|(?:can|could)\s+you\s+(?:explain|describe|translate)\s+(?:it|that|this)\b)",
     re.IGNORECASE,
 )
 
@@ -66,6 +68,10 @@ def resolve_retrieval_query(request: AnswerRequest) -> str:
     query = request.query
     if not request.history or not _FOLLOW_UP_RE.search(query):
         return query
+    # A new named product is self-contained and must not inherit the previous
+    # product's topic (for example, switching from savings to current accounts).
+    if re.match(r"^\s*(?:and\s+)?what\s+about\s+(?:a\s+)?current\s+account\b", query, re.I):
+        return query
     prior_questions = [
         message.content.strip()
         for message in request.history
@@ -73,6 +79,24 @@ def resolve_retrieval_query(request: AnswerRequest) -> str:
     ][-2:]
     # Keep the literal latest question intact so context can clarify, never replace intent.
     return " ".join((*prior_questions, query)) if prior_questions else query
+
+
+def _evidence_relevance_query(request: AnswerRequest) -> str:
+    """Use current intent for filtering, with the last user topic for translation asks."""
+    query = request.query
+    if re.match(
+        r"^\s*(?:can|could)\s+you\s+(?:explain|describe|translate)\s+(?:it|that|this)\b",
+        query,
+        re.IGNORECASE,
+    ):
+        prior_user_questions = [
+            message.content.strip()
+            for message in request.history
+            if message.role == "user" and message.content.strip()
+        ]
+        if prior_user_questions:
+            return prior_user_questions[-1]
+    return query
 
 
 def _relevant_evidence_bundle(query: str, bundle: EvidenceBundle) -> EvidenceBundle:
@@ -278,7 +302,12 @@ class ChatService:
         stage_started = time.perf_counter()
         try:
             evidence = self._evidence_builder(chunks, source_metadata=source_metadata)
-            evidence = _relevant_evidence_bundle(retrieval_query, evidence)
+            # Retrieval can use history to resolve an elliptical question. The
+            # evidence gate uses only the literal current turn so old topics do
+            # not make unrelated previous-turn evidence appear relevant.
+            evidence = _relevant_evidence_bundle(
+                _evidence_relevance_query(request), evidence
+            )
         finally:
             logger.info(
                 "chat_stage=evidence_preparation duration_ms=%.3f",

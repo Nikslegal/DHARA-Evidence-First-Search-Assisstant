@@ -17,6 +17,8 @@ RUN groupadd --system --gid 10001 dhara \
     && useradd --system --uid 10001 --gid dhara --home-dir /app dhara
 
 COPY --chown=dhara:dhara backend/app /app/backend/app
+COPY --chown=dhara:dhara backend/alembic /app/backend/alembic
+COPY --chown=dhara:dhara backend/alembic.ini /app/backend/alembic.ini
 COPY --chown=dhara:dhara backend/container_entrypoint.py /app/backend/container_entrypoint.py
 
 USER dhara

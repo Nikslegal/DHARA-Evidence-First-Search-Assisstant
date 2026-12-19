@@ -50,6 +50,16 @@ export function requestedLanguage(query: string): RequestedLanguage {
   return detectedLanguageToRequest(detectLanguage(query));
 }
 
+/** Serialize only backend-supported chat fields, including bounded context turns. */
+export function serializeChatRequest(request: ChatRequest, requested: RequestedLanguage) {
+  return {
+    query: request.message,
+    requested_language: requested,
+    max_output_tokens: 2048,
+    ...(request.history?.length ? { history: request.history.slice(-6) } : {}),
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -189,11 +199,7 @@ export async function requestAnswer(request: ChatRequest, signal?: AbortSignal):
   const response = await fetch(`${apiBase}${endpoint}`, {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({
-      query: request.message,
-      requested_language: requested,
-      max_output_tokens: 2048,
-    }),
+    body: JSON.stringify(serializeChatRequest(request, requested)),
     // Allow time for sequential generation and verification calls to local Ollama,
     // while retaining caller cancellation and a bounded timeout.
     signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,

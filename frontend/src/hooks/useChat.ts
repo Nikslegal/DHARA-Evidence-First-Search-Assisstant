@@ -180,20 +180,36 @@ export function useChat() {
     requestControllerRef.current?.abort();
   }, []);
 
-  const sendMessage = useCallback(async (raw: string, selectedCategory: CategoryId = category) => {
+  const sendMessage = useCallback(async (
+    raw: string,
+    selectedCategory: CategoryId = category,
+    retryExisting = false,
+  ) => {
     const text = raw.trim();
     if (!text || sendingRef.current) return;
+    const targetId = activeId ?? createId();
+    const existingConversation = conversations.find((conversation) => conversation.id === targetId);
+    if (retryExisting && !existingConversation) return;
     sendingRef.current = true;
     setApiError(null);
 
     const now = new Date().toISOString();
-    const userMessage: Message = { id: createId(), role: "user", text, createdAt: now };
-    const targetId = activeId ?? createId();
-    setConversations((current) => current.some((conversation) => conversation.id === targetId)
-      ? current.map((conversation) => conversation.id === targetId
-        ? { ...conversation, updatedAt: now, category: selectedCategory, messages: [...conversation.messages, userMessage] }
-        : conversation)
-      : [{ id: targetId, title: titleFrom(text), updatedAt: now, messages: [userMessage], category: selectedCategory }, ...current]);
+    if (retryExisting) {
+      setConversations((current) => current.map((conversation) => {
+        if (conversation.id !== targetId) return conversation;
+        const messages = [...conversation.messages];
+        const last = messages.at(-1);
+        if (last?.role === "assistant" && last.state === "error") messages.pop();
+        return { ...conversation, updatedAt: now, category: selectedCategory, messages };
+      }));
+    } else {
+      const userMessage: Message = { id: createId(), role: "user", text, createdAt: now };
+      setConversations((current) => current.some((conversation) => conversation.id === targetId)
+        ? current.map((conversation) => conversation.id === targetId
+          ? { ...conversation, updatedAt: now, category: selectedCategory, messages: [...conversation.messages, userMessage] }
+          : conversation)
+        : [{ id: targetId, title: titleFrom(text), updatedAt: now, messages: [userMessage], category: selectedCategory }, ...current]);
+    }
     setActiveId(targetId);
     setPendingId(targetId);
 
@@ -201,11 +217,23 @@ export function useChat() {
     requestControllerRef.current = requestController;
     let reply: AssistantReply;
     try {
+      const historyMessages = [...(existingConversation?.messages ?? [])];
+      if (retryExisting) {
+        let currentQuestionIndex = -1;
+        for (let index = historyMessages.length - 1; index >= 0; index -= 1) {
+          if (historyMessages[index].role === "user") {
+            currentQuestionIndex = index;
+            break;
+          }
+        }
+        if (currentQuestionIndex >= 0) historyMessages.splice(currentQuestionIndex, 1);
+      }
       reply = await requestAnswer({
         message: text,
         answerLanguage,
         conversationId: targetId,
         category: selectedCategory,
+        history: conversationHistory(historyMessages),
       }, requestController.signal);
     } catch (error) {
       if (requestController.signal.aborted) {
@@ -243,7 +271,13 @@ export function useChat() {
     sendingRef.current = false;
     requestControllerRef.current = null;
     setPendingId(null);
-  }, [activeId, answerLanguage, category]);
+  }, [activeId, answerLanguage, category, conversations]);
+
+  const retryLastMessage = useCallback(() => {
+    const conversation = conversations.find((item) => item.id === activeId);
+    const lastUserMessage = conversation?.messages.slice().reverse().find((message) => message.role === "user");
+    if (lastUserMessage) void sendMessage(lastUserMessage.text, conversation?.category ?? category, true);
+  }, [activeId, category, conversations, sendMessage]);
 
   const active = conversations.find((conversation) => conversation.id === activeId) ?? null;
   return {
@@ -261,6 +295,7 @@ export function useChat() {
     sending: pendingId !== null && pendingId === activeId,
     busy: pendingId !== null,
     sendMessage,
+    retryLastMessage,
     cancelRequest,
     startNewConversation,
     selectConversation,

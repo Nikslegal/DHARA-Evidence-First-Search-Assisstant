@@ -48,6 +48,7 @@ _CAMPAIGN_IDENTITY_GENERIC_TERMS = frozenset({
     "eligible", "criteria", "criterion", "account", "accounts", "benefit",
     "benefits", "terms", "conditions", "tnc",
 })
+_SPECIALIZED_ACCOUNT_TERMS = frozenset({"kisan", "nre", "nro"})
 _ELIGIBILITY_INTENT_TERMS = frozenset({
     "eligible", "eligibility", "criteria", "criterion", "qualification",
     "qualifications",
@@ -114,6 +115,13 @@ def _relevant_evidence_bundle(query: str, bundle: EvidenceBundle) -> EvidenceBun
     )
     retained = []
     for item, is_campaign_source, _identity in campaign_sources:
+        title_terms = {
+            token.casefold() for token in _QUERY_TOKEN_RE.findall(item.title or "")
+        }
+        specialized_account_terms = title_terms & _SPECIALIZED_ACCOUNT_TERMS
+        if specialized_account_terms and not specialized_account_terms & query_terms:
+            continue
+
         source_context = " ".join((item.title or "", item.citation.url, item.category))
         context_terms = {
             token.casefold() for token in _QUERY_TOKEN_RE.findall(source_context)

@@ -81,25 +81,35 @@ retrieval can work.
    so the configured host connection must use port `5433`. Keep `.env`
    uncommitted and do not share its credentials.
 
-2. Start PostgreSQL, install backend requirements, and apply migrations:
+2. Provision the E5 model under `data/models/multilingual-e5-small` and make
+   the configured Ollama model available, then start all containers:
 
    ```powershell
-   docker compose --env-file .env -f infra/docker-compose.yml up -d
-   .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-   .\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
+   docker compose --env-file .env -f infra/docker-compose.yml up --build -d
    ```
 
-3. In a repository-root terminal, start the API:
+Compose starts PostgreSQL, runs additive Alembic upgrades, starts FastAPI,
+   and serves the production frontend at `http://127.0.0.1:8080`. PostgreSQL
+   data stays in the named `dhara_postgres_data` volume.
+
+3. For native backend development instead, start PostgreSQL and migrate with:
 
    ```powershell
-   .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+   docker compose --env-file .env -f infra/docker-compose.yml up -d postgres migrate
    ```
 
    The chat endpoint is `POST /api/v1/chat`; `/health` is a liveness check, not
    a database or model readiness check. Without relevant authorized source
    documents, questions about AU Bank policy should result in abstention.
 
-4. To run the frontend, use a separate terminal:
+   Install backend requirements and start FastAPI in a separate terminal:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+   .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+   ```
+
+4. To run the frontend in Vite development mode, use a separate terminal:
 
    ```powershell
    Set-Location frontend
@@ -109,8 +119,44 @@ retrieval can work.
 
    The Vite configuration binds to `127.0.0.1:5173`. Configure the matching
    origin in `API_CORS_ORIGINS` if it is not already present in your local
-   environment file. The frontend API base URL can be set with
-   `VITE_API_BASE_URL`.
+   environment file. Set `VITE_API_BASE_URL=http://127.0.0.1:8000`. FAQ cards
+   are demo query suggestions; clicking one submits its question to the real
+   chat API. Conversation history is sent as bounded context only.
+
+## Deployment notes
+
+The frontend is a production static build served by Nginx. It proxies `/api/`
+and `/health` to FastAPI on the internal Compose network, so browser requests
+are same-origin and do not depend on container DNS. Terminate HTTPS at the
+hosting platform's ingress or reverse proxy and expose only the frontend.
+Keep PostgreSQL private, set credentials through platform secrets, and
+URL-encode reserved characters in database credentials. The `migrate` service
+runs Alembic upgrades before the backend starts; inspect existing schema state
+before connecting to an existing database.
+
+Use the production overlay with Compose v2.24.4 or newer:
+
+```powershell
+docker compose --env-file .env -f infra/docker-compose.yml -f infra/docker-compose.production.yml up --build -d
+```
+
+Set `LLM_OLLAMA_BASE_URL` to the private Ollama endpoint reachable from the
+backend, `DHARA_FRONTEND_BIND=0.0.0.0` when the host ingress needs to reach the
+frontend port, and `API_CORS_ORIGINS=[]` when browser traffic uses the Nginx
+same-origin proxy. The production overlay removes published PostgreSQL and
+backend ports; only the frontend is exposed. Configure TLS at the hosting
+ingress.
+
+The backend container requires E5 model files at
+`data/models/multilingual-e5-small` (read-only mount) and an Ollama service
+with the configured model. For a remote deployment, provide the model mount
+and set `LLM_OLLAMA_BASE_URL` to an authorized reachable Ollama endpoint. The
+Compose default targets a host Ollama process for local use; this project does
+not include an Ollama container. Model weights must be provisioned separately.
+No production AU Bank corpus is included or automatically published. Populate
+PostgreSQL only from authorized source content through the documented
+SQLite-to-PostgreSQL publishing pipeline. Until relevant evidence exists,
+abstention is the expected response.
 
 For component details, see the [backend guide](backend/README.md), [frontend
 guide](frontend/README.md), and [evaluation guide](evaluation/README.md).

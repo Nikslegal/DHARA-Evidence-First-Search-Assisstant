@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mapChatResponse, requestedLanguage } from "./chatApi";
+import { mapChatResponse, requestedLanguage, serializeChatRequest } from "./chatApi";
 
 const citation = {
   citation_id: "cite-1",
@@ -70,5 +70,26 @@ describe("mapChatResponse", () => {
     expect(requestedLanguage("नमस्ते, खाता कैसे खोलूँ?")).toBe("hindi");
     expect(requestedLanguage("mujhe savings account ke baare mein batao")).toBe("hinglish");
     expect(requestedLanguage("kal interest update")).toBe("auto");
+  });
+});
+
+describe("serializeChatRequest", () => {
+  it("sends the latest bounded history through the backend history schema", () => {
+    const history = Array.from({ length: 8 }, (_, index) => ({
+      role: "user" as const,
+      content: `Question ${index}`,
+    }));
+    expect(serializeChatRequest({
+      message: "What about those?",
+      answerLanguage: "auto",
+      conversationId: "local-only-id",
+      category: "accounts",
+      history,
+    }, "english")).toEqual({
+      query: "What about those?",
+      requested_language: "english",
+      max_output_tokens: 2048,
+      history: history.slice(-6),
+    });
   });
 });

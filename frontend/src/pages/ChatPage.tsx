@@ -19,6 +19,7 @@ export function ChatPage() {
   const {
     language, setLanguage, conversations, activeId, activeMessages, category, setCategory,
     sending, sendMessage, cancelRequest, startNewConversation, selectConversation,
+    retryLastMessage,
     answerLanguage, setAnswerLanguage,
     apiError,
   } = useChat();
@@ -75,7 +76,12 @@ export function ChatPage() {
             onCategoryChange={setCategory}
             onSuggest={handleFaq}
           />
-          {apiError ? <p className={styles.apiError} role="alert">{text.connectionError}</p> : null}
+          {apiError ? (
+            <div className={styles.apiError} role="alert">
+              <span>{text.connectionError}</span>
+              <button type="button" onClick={retryLastMessage}>{text.retryAction}</button>
+            </div>
+          ) : null}
           <ChatInput
             language={language}
             answerLanguage={answerLanguage}

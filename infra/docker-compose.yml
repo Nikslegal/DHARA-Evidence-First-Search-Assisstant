@@ -25,7 +25,7 @@ services:
     env_file:
       - ../.env
     environment:
-      LLM_OLLAMA_BASE_URL: "http://host.docker.internal:11434"
+      LLM_OLLAMA_BASE_URL: "${LLM_OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
       EMBEDDING_MODEL_PATH: "/app/data/models/multilingual-e5-small"
       DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-dhara}:${POSTGRES_PASSWORD}@localhost:5433/${POSTGRES_DB:-dhara}"
     volumes:
@@ -62,6 +62,44 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-dhara}:${POSTGRES_PASSWORD}@localhost:5433/${POSTGRES_DB:-dhara}"
+    command: ["alembic", "-c", "backend/alembic.ini", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "${DHARA_FRONTEND_BIND:-127.0.0.1}:8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
 
 volumes:
   dhara_postgres_data:

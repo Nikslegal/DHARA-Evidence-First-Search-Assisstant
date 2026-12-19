@@ -140,6 +140,79 @@ def test_query_relevance_filter_keeps_eligibility_evidence_and_excludes_related_
     assert filtered.citations == (bundle.evidence[0].citation,)
 
 
+def test_generic_savings_documents_query_excludes_specialized_accounts() -> None:
+    shared_text = "Documents required to open a savings account include identity proof."
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=81, text=shared_text, title="AU Vikaas Savings Account",
+            source_url="https://au.bank.in/accounts/vikaas",
+        ),
+        _chunk(
+            chunk_id=82, text=shared_text, title="AU Savings Account - Value",
+            source_url="https://au.bank.in/accounts/value",
+        ),
+        _chunk(
+            chunk_id=83, text=shared_text, title="AU Digital Savings Account",
+            source_url="https://au.bank.in/accounts/digital",
+        ),
+        _chunk(
+            chunk_id=84, text=shared_text, title="AU Kisan Savings Account",
+            source_url="https://au.bank.in/accounts/kisan",
+        ),
+        _chunk(
+            chunk_id=85, text=shared_text, title="NRE Account Conversion Blog",
+            source_url="https://au.bank.in/blogs/nre-conversion",
+        ),
+        _chunk(
+            chunk_id=86, text=shared_text, title="NRO Account Conversion Blog",
+            source_url="https://au.bank.in/blogs/nro-conversion",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        "What documents are required to open a savings account?", bundle,
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [81, 82, 83]
+    assert filtered.citations == tuple(item.citation for item in filtered.evidence)
+
+
+@pytest.mark.parametrize(
+    ("query", "chunk_id", "title"),
+    [
+        (
+            "What documents are required to open a Kisan Savings Account?",
+            87,
+            "AU Kisan Savings Account",
+        ),
+        (
+            "What documents are required for an NRE Account?",
+            88,
+            "NRE Account Conversion Blog",
+        ),
+        (
+            "What documents are required for an NRO Account?",
+            89,
+            "NRO Account Conversion Blog",
+        ),
+    ],
+)
+def test_explicit_specialized_account_query_retains_matching_evidence(
+    query: str, chunk_id: int, title: str,
+) -> None:
+    bundle = build_evidence_bundle([_chunk(
+        chunk_id=chunk_id,
+        text="Documents required to open a savings account include identity proof.",
+        title=title,
+        source_url=f"https://au.bank.in/accounts/{chunk_id}",
+    )], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(query, bundle)
+
+    assert [item.chunk_id for item in filtered.evidence] == [chunk_id]
+    assert filtered.citations == bundle.citations
+
+
 def test_general_savings_eligibility_excludes_campaign_specific_eligibility() -> None:
     bundle = build_evidence_bundle([
         _chunk(

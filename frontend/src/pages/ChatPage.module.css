@@ -2,7 +2,8 @@
 .accent { flex: none; height: 4px; background: var(--orange); }
 .body { display: flex; flex: 1; min-height: 0; }
 .column { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
-.apiError { flex: none; margin: 0; padding: 10px 20px; background: #fff0dc; color: var(--plum); font-size: 13px; text-align: center; }
+.apiError { display: flex; flex: none; align-items: center; justify-content: center; gap: 12px; margin: 0; padding: 10px 20px; background: #fff0dc; color: var(--plum); font-size: 13px; text-align: center; }
+.apiError button { border: 0; padding: 4px 8px; border-radius: 6px; background: var(--plum); color: white; font: inherit; cursor: pointer; }
 .profileBackdrop { position: fixed; z-index: 50; inset: 0; display: grid; place-items: center; padding: 20px; background: rgb(30 15 33 / 46%); }
 .profileCard { position: relative; width: min(420px, 100%); padding: 30px; border: 1px solid var(--line); border-radius: 24px; background: var(--white); box-shadow: 0 24px 70px rgb(30 15 33 / 24%); }
 .profileClose { position: absolute; top: 14px; right: 14px; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 11px; color: var(--plum); background: var(--lavender); }

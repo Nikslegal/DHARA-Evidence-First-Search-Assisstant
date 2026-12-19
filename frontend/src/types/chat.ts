@@ -67,6 +67,8 @@ export interface ChatRequest {
   answerLanguage: AnswerLanguage;
   conversationId: string;
   category: CategoryId;
+  /** Prior turns are bounded context only; the backend independently validates them. */
+  history?: { role: "user" | "assistant"; content: string }[];
 }
 
 export interface FaqItem {

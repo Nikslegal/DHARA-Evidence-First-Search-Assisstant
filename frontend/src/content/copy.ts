@@ -47,6 +47,7 @@ export interface Copy {
   verificationFailed: string;
   safeUnavailable: string;
   connectionError: string;
+  retryAction: string;
   citationsLabel: string;
   evidenceId: string;
   citationIdLabel: string;
@@ -150,6 +151,7 @@ const en: Copy = {
     verificationFailed: "Verification unavailable",
     safeUnavailable: "DHARA could not verify an answer from the available evidence, so no factual answer is shown.",
     connectionError: "Could not reach DHARA’s answering service. Your question is saved; please try again.",
+    retryAction: "Retry",
     citationsLabel: "Cited source",
     evidenceId: "Evidence ID",
     citationIdLabel: "Citation ID",
@@ -272,6 +274,7 @@ const hi: Copy = {
     verificationFailed: "सत्यापन उपलब्ध नहीं",
     safeUnavailable: "उपलब्ध साक्ष्य से DHARA उत्तर सत्यापित नहीं कर सकी, इसलिए कोई तथ्यात्मक उत्तर नहीं दिखाया गया।",
     connectionError: "DHARA की उत्तर सेवा से संपर्क नहीं हो सका। आपका प्रश्न सहेजा गया है; कृपया फिर प्रयास करें।",
+    retryAction: "फिर कोशिश करें",
     citationsLabel: "उद्धृत स्रोत",
     evidenceId: "प्रमाण ID",
     citationIdLabel: "Citation ID",

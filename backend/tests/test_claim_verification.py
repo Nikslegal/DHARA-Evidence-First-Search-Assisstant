@@ -153,6 +153,46 @@ def test_clearly_supported_claim_is_retained_with_original_citation() -> None:
     assert result.claim_results[0].status == "supported"
 
 
+def test_heading_and_list_candidates_support_claim_without_unrelated_entry() -> None:
+    text = (
+        "Required materials\n"
+        "To complete registration, provide the following documents:\n"
+        "Government-issued identity document\n"
+        "Tax identification document\n"
+        "Optional paper statements are available on request."
+    )
+    bundle = _bundle(_chunk(1, text))
+    evidence = bundle.evidence[0]
+    answer = _answer(bundle, (
+        "c1",
+        "Registration requires a government-issued identity document and tax identification document.",
+        (0,),
+    ))
+    selected_indices = (1, 2, 3)
+    verifier_response = _assessment(
+        "supported", (evidence.evidence_id,), supporting_quotes=[
+            _selection(evidence.evidence_id, index) for index in selected_indices
+        ],
+    )
+    verifier = FakeVerifier(verifier_response)
+
+    result = _run(answer, bundle, verifier)
+
+    assert result.status == "verified"
+    payload = json.loads(verifier.requests[0].messages[1].content.split("\n", 1)[1])
+    candidates = payload["evidence"][0]["sentence_candidates"]
+    assert [candidate["text"] for candidate in candidates] == [
+        "Required materials",
+        "To complete registration, provide the following documents:",
+        "Government-issued identity document",
+        "Tax identification document",
+        "Optional paper statements are available on request.",
+    ]
+    parsed_response = json.loads(verifier_response)
+    assert [quote["n"] for quote in parsed_response["q"]] == [1, 2, 3]
+    assert 4 not in [quote["n"] for quote in parsed_response["q"]]
+
+
 @pytest.mark.parametrize("status", ["insufficient", "contradicted"])
 def test_unsupported_or_contradicted_claim_is_not_presented_as_fact(status: str) -> None:
     bundle = _bundle(_chunk(1, "Synthetic excerpt discusses the account."))
@@ -217,24 +257,32 @@ def test_compact_batch_keeps_supported_contradicted_and_insufficient_outcomes() 
     ]
     assert result.status == "partial"
     assert [claim.claim_id for claim in result.accepted_claims] == ["c1"]
+    assessment_array_schema = verifier.requests[0].format["properties"]["a"]
+    assert assessment_array_schema["minItems"] == 3
+    assert assessment_array_schema["maxItems"] == 3
 
 
-def test_ten_claim_batch_uses_compact_response_and_bounded_output_budget() -> None:
+def test_ten_claims_use_two_compact_batches_with_bounded_output_budgets() -> None:
     bundle = _bundle(_chunk(1, "Synthetic evidence."))
     answer = _answer(
         bundle,
         *((f"c{index}", f"Claim {index}.", (0,)) for index in range(10)),
     )
-    raw = json.dumps({"a": [
+    outputs = [json.dumps({"a": [
         {"c": claim.claim_id, **json.loads(_assessment("insufficient"))}
-        for claim in answer.claims
-    ]})
-    verifier = FakeVerifier(raw)
+        for claim in answer.claims[start:start + 5]
+    ]}) for start in (0, 5)]
+    verifier = FakeVerifier(*outputs)
 
     result = _run(answer, bundle, verifier)
 
-    assert len(verifier.requests) == 1
-    assert verifier.requests[0].max_tokens == 960
+    assert len(verifier.requests) == 2
+    assert [request.max_tokens for request in verifier.requests] == [1200, 1200]
+    assert all(
+        request.format["properties"]["a"]["minItems"] == 5
+        and request.format["properties"]["a"]["maxItems"] == 5
+        for request in verifier.requests
+    )
     assert result.status == "abstained"
     assert [item.status for item in result.claim_results] == ["insufficient"] * 10
 
@@ -247,14 +295,15 @@ def test_claims_over_batch_limit_are_assessed_in_complete_compact_batches() -> N
     )
     outputs = [json.dumps({"a": [
         {"c": claim.claim_id, **json.loads(_assessment("insufficient"))}
-        for claim in answer.claims[:10]
-    ]}), '{"a":[{"c":"c10"']
+        for claim in answer.claims[start:start + 5]
+    ]}) for start in (0, 5)]
+    outputs.append('{"a":[{"c":"c10"')
     verifier = FakeVerifier(*outputs)
 
     result = _run(answer, bundle, verifier)
 
-    assert len(verifier.requests) == 2
-    assert [request.max_tokens for request in verifier.requests] == [960, 256]
+    assert len(verifier.requests) == 3
+    assert [request.max_tokens for request in verifier.requests] == [1200, 1200, 640]
     assert [item.claim_id for item in result.claim_results] == [
         claim.claim_id for claim in answer.claims
     ]
@@ -294,6 +343,9 @@ def test_missing_or_duplicate_claim_assessments_fail_closed(
     assert result.answer.status == "abstained"
     assert [item.status for item in result.claim_results] == ["not_assessed", "not_assessed"]
     assert len(verifier.requests) == 1
+    assessment_array_schema = verifier.requests[0].format["properties"]["a"]
+    assert assessment_array_schema["minItems"] == 2
+    assert assessment_array_schema["maxItems"] == 2
 
 
 def test_truncated_batch_json_fails_closed() -> None:
@@ -511,7 +563,7 @@ def test_malformed_batch_json_logs_safe_parser_position_and_fails_closed(caplog)
     assert "line=1" in output and "column=" in output and "position=" in output
     assert "PRIVATE_RESPONSE_SENTINEL" not in output
     assert raw not in output
-    assert "num_predict=256" in output
+    assert "num_predict=640" in output
     assert "response_chars=" in output
     assert "completion_tokens=12" in output
     assert "done_reason=stop" in output
@@ -684,14 +736,14 @@ def test_selected_sentence_materializes_as_exact_source_text_only() -> None:
     bundle = _bundle(_chunk(1, "First source sentence. Second source sentence!"))
     item = bundle.evidence[0]
     candidates = _sentence_candidates(item.text)
-    assert "".join(candidates) == item.text
+    assert candidates == ("First source sentence.", "Second source sentence!")
     quotes = _resolve_quote_selections(
         (_QuoteSelection(e=item.evidence_id, n=1),),
         {item.evidence_id: item},
         {item.evidence_id: candidates},
     )
 
-    assert quotes[0].quote == " Second source sentence!"
+    assert quotes[0].quote == "Second source sentence!"
     assert quotes[0].quote in item.text
 
 
@@ -730,12 +782,16 @@ def test_malformed_or_untrusted_supporting_quote_fails_closed(quote: object) -> 
 
 
 def test_prompt_documents_structured_supporting_quotes() -> None:
-    assert '"a":[{"c":"c1","s":"s"' in _SYSTEM_PROMPT
-    assert "fewest exact sentences" in _SYSTEM_PROMPT
-    assert "Python constructs quotes" in _SYSTEM_PROMPT
-    assert "assess every input claim exactly once" in _SYSTEM_PROMPT
-    assert "Return no explanations" in _SYSTEM_PROMPT
-    assert "Include all direct contradiction IDs" in _SYSTEM_PROMPT
+    prompt = " ".join(_SYSTEM_PROMPT.split())
+    assert '"a":[{"c":"c1","s":"s"' in prompt
+    assert "fewest exact sentences" in prompt
+    assert "Python constructs quotes" in prompt
+    assert "assess every input claim exactly once" in prompt
+    assert "Return no explanations" in prompt
+    assert "Include all direct contradiction IDs" in prompt
+    assert "complete structured excerpt, not as isolated lines" in prompt
+    assert "introductory statement and relevant list entries" in prompt
+    assert "Do not select unrelated list entries as support" in prompt
 
 
 def test_provider_failure_fails_all_claims_in_the_single_batch_closed() -> None:

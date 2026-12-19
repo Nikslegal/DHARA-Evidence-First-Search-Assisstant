@@ -175,8 +175,9 @@ class OllamaChatProvider:
                 f"Configured Ollama model is unavailable: {self.model}"
             )
         if not response.is_success:
+            response_body = " ".join(response.text.split())[:500]
             raise LocalLLMRequestError(
-                f"Local Ollama returned HTTP status {response.status_code}"
+                f"Local Ollama returned HTTP status {response.status_code}: {response_body}"
             )
         try:
             body: Any = response.json()

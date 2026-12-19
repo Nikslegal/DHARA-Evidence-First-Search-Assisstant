@@ -85,6 +85,7 @@ def test_successful_mocked_ollama_response_and_request_shape() -> None:
     payload = json.loads(seen[0].content)
     assert payload["model"] == "test-model"
     assert payload["stream"] is False
+    assert payload["think"] is False
     assert payload["format"] == "json"
     assert payload["messages"][-1] == {"role": "user", "content": "Synthetic question"}
     assert payload["options"] == {
@@ -227,9 +228,9 @@ def test_nonlocal_or_malformed_endpoint_is_rejected(base_url: str) -> None:
         OllamaChatProvider(base_url=base_url)
 
 
-def test_other_non_success_status_maps_to_request_error() -> None:
+def test_other_non_success_status_includes_normalized_response_body() -> None:
     def respond(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, text="private synthetic server detail")
+        return httpx.Response(503, text="  Ollama   runner\nfailed  ")
 
     async def run() -> None:
         async with _client(respond) as client:
@@ -238,7 +239,26 @@ def test_other_non_success_status_maps_to_request_error() -> None:
 
     with pytest.raises(LocalLLMRequestError, match="503") as error:
         asyncio.run(run())
-    assert "private synthetic server detail" not in str(error.value)
+    assert str(error.value) == "Local Ollama returned HTTP status 503: Ollama runner failed"
+
+
+def test_non_success_response_body_is_truncated_to_500_characters() -> None:
+    response_body = f"runner-error:{'x' * 600}"
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text=response_body)
+
+    async def run() -> None:
+        async with _client(respond) as client:
+            provider = OllamaChatProvider(client=client)
+            await provider.generate(_request())
+
+    with pytest.raises(LocalLLMRequestError, match="502") as error:
+        asyncio.run(run())
+
+    message_body = str(error.value).split(": ", maxsplit=1)[1]
+    assert message_body == response_body[:500]
+    assert len(message_body) == 500
 
 
 def test_redirect_is_not_followed_to_an_external_host() -> None:

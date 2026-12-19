@@ -1,0 +1,14 @@
+# Production overlay for Docker Compose v2.24.4 or newer.
+services:
+  postgres:
+    ports: !reset []
+
+  backend:
+    ports: !reset []
+    environment:
+      APP_ENV: production
+      LLM_OLLAMA_BASE_URL: ${LLM_OLLAMA_BASE_URL:?Set the reachable Ollama URL}
+
+  frontend:
+    ports: !override
+      - "${DHARA_FRONTEND_BIND:-0.0.0.0}:8080:8080"

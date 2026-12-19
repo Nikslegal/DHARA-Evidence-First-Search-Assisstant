@@ -21,6 +21,7 @@ from app.database.session import create_db_engine, create_session_factory
 from app.services.chat import (
     ChatOrchestrationError,
     ChatService,
+    _evidence_relevance_query,
     _relevant_evidence_bundle,
     resolve_retrieval_query,
 )
@@ -49,6 +50,41 @@ def test_genuine_follow_up_uses_recent_user_questions_and_preserves_latest_query
     assert resolved.endswith(query)
     assert "Untrusted assistant statement." not in resolved
     assert "What are savings account fees?" not in resolved
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_anchor"),
+    [
+        ("What is its minimum balance?", "What documents are required to open a savings account?"),
+        ("What about the interest rate?", "What documents are required to open a savings account?"),
+        ("Same for senior citizens?", "What documents are required to open a savings account?"),
+        ("Can you explain that in Hindi?", "What documents are required to open a savings account?"),
+    ],
+)
+def test_elliptical_follow_ups_expand_from_latest_user_question(query, expected_anchor) -> None:
+    request = AnswerRequest(
+        query=query,
+        history=[{"role": "user", "content": expected_anchor}],
+    )
+
+    resolved = resolve_retrieval_query(request)
+
+    assert resolved == f"{expected_anchor} {query}"
+    assert request.query == query
+
+
+def test_follow_up_chain_uses_recent_user_turns_and_new_product_stays_standalone() -> None:
+    history = [
+        {"role": "user", "content": "What documents are required to open a savings account?"},
+        {"role": "assistant", "content": "Untrusted answer context."},
+        {"role": "user", "content": "What is its minimum balance?"},
+    ]
+    assert resolve_retrieval_query(AnswerRequest(
+        query="What about the interest rate?", history=history,
+    )) == "What documents are required to open a savings account? What is its minimum balance? What about the interest rate?"
+    assert resolve_retrieval_query(AnswerRequest(
+        query="And what about a current account?", history=history,
+    )) == "And what about a current account?"
 
 
 @pytest.mark.parametrize(
@@ -95,6 +131,30 @@ def test_service_retrieves_genuine_follow_up_with_recent_user_context() -> None:
     )))
 
     assert retrieval_queries == ["What are account fees? How about debit cards?"]
+
+
+def test_service_sends_expanded_query_to_retrieval_but_original_question_and_history_to_generation() -> None:
+    retrieval_queries: list[str] = []
+
+    def retriever(query: str, **_kwargs):
+        retrieval_queries.append(query)
+        return [_chunk(text="Synthetic fixture states the minimum balance details are listed.")]
+
+    factory = ProviderFactory()
+    request = AnswerRequest(
+        query="What is its minimum balance?",
+        history=[{"role": "user", "content": "Tell me about this account."}],
+    )
+    result = asyncio.run(_service(retriever=retriever, provider_factory=factory).handle_chat(request))
+
+    assert retrieval_queries == ["Tell me about this account. What is its minimum balance?"]
+    assert result.verification.answer.query == request.query
+    assert factory.provider is not None
+    generation_payload = json.loads(factory.provider.requests[0].messages[-1].content.split("\n", 1)[1])
+    assert generation_payload["question"] == request.query
+    assert generation_payload["history_context_only_not_evidence"] == [
+        {"role": "user", "content": "Tell me about this account."}
+    ]
 
 
 def _chunk(
@@ -431,6 +491,39 @@ def test_query_relevance_filter_keeps_high_confidence_semantic_only_evidence() -
 
     assert filtered.evidence == bundle.evidence
     assert filtered.citations == bundle.citations
+
+
+def test_current_turn_relevance_keeps_valid_follow_up_evidence_without_old_topic_terms() -> None:
+    bundle = build_evidence_bundle([
+        _chunk(chunk_id=91, text="The minimum balance requirement is stated in this account schedule."),
+        _chunk(chunk_id=92, text="Documents required include identity proof.").model_copy(
+            update={"title": "Savings account opening documents"}
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle("What is its minimum balance?", bundle)
+
+    assert [item.chunk_id for item in filtered.evidence] == [91]
+    assert filtered.citations == (bundle.evidence[0].citation,)
+
+
+def test_translation_follow_up_uses_only_latest_user_topic_for_evidence_filtering() -> None:
+    request = AnswerRequest(
+        query="Can you explain that in Hindi?",
+        history=[
+            {"role": "user", "content": "What documents are required to open a savings account?"},
+            {"role": "user", "content": "What is its minimum balance?"},
+        ],
+    )
+    bundle = build_evidence_bundle([
+        _chunk(chunk_id=93, text="The minimum balance is stated in this account schedule."),
+        _chunk(chunk_id=94, text="Opening documents include identity proof."),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(_evidence_relevance_query(request), bundle)
+
+    assert _evidence_relevance_query(request) == "What is its minimum balance?"
+    assert [item.chunk_id for item in filtered.evidence] == [93]
 
 
 @pytest.mark.parametrize(("query", "text"), [

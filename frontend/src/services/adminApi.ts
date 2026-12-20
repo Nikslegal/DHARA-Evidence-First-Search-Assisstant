@@ -97,7 +97,7 @@ function apiBase(): string {
   const configured = import.meta.env.VITE_API_BASE_URL;
   return typeof configured === "string" && configured.trim()
     ? configured.trim().replace(/\/$/, "")
-    : "http://127.0.0.1:8000";
+    : "";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

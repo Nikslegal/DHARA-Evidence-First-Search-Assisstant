@@ -25,7 +25,6 @@ type ApiChatResponse = {
   };
 };
 
-const apiBase = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/$/, "");
 const configuredTimeout = Number(import.meta.env.VITE_CHAT_TIMEOUT_MS ?? 300000);
 const requestTimeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout >= 1000
   ? configuredTimeout
@@ -39,11 +38,14 @@ export async function requestFaqs(_language: Language, _category: CategoryId): P
   return { items: demoFaqs, demo: true };
 }
 
-export class ApiConfigurationError extends Error {
-  constructor(message = "The chat API endpoint is not configured.") {
-    super(message);
-    this.name = "ApiConfigurationError";
-  }
+export function chatApiUrl(
+  path: string,
+  configuredBase: string | undefined = import.meta.env.VITE_API_BASE_URL,
+): string {
+  const base = typeof configuredBase === "string"
+    ? configuredBase.trim().replace(/\/$/, "")
+    : "";
+  return `${base}${path}`;
 }
 
 export function requestedLanguage(query: string): RequestedLanguage {
@@ -191,12 +193,11 @@ export function mapChatResponse(
 
 /** Serialize only fields accepted by the backend chat request schema. */
 export async function requestAnswer(request: ChatRequest, signal?: AbortSignal): Promise<AssistantReply> {
-  if (!apiBase) throw new ApiConfigurationError();
   const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
   const requested = request.answerLanguage === "auto"
     ? requestedLanguage(request.message)
     : configuredAnswerLanguage(request.answerLanguage);
-  const response = await fetch(`${apiBase}${endpoint}`, {
+  const response = await fetch(chatApiUrl(endpoint), {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
     body: JSON.stringify(serializeChatRequest(request, requested)),

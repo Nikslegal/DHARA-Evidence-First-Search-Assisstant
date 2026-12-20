@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mapChatResponse, requestedLanguage, serializeChatRequest } from "./chatApi";
+import { chatApiUrl, mapChatResponse, requestedLanguage, serializeChatRequest } from "./chatApi";
 
 const citation = {
   citation_id: "cite-1",
@@ -91,5 +91,17 @@ describe("serializeChatRequest", () => {
       max_output_tokens: 2048,
       history: history.slice(-6),
     });
+  });
+});
+
+describe("chatApiUrl", () => {
+  it("uses the same-origin API route when no build-time base URL is supplied", () => {
+    expect(chatApiUrl("/api/v1/chat", undefined)).toBe("/api/v1/chat");
+    expect(chatApiUrl("/api/v1/chat", "")).toBe("/api/v1/chat");
+  });
+
+  it("preserves an explicitly configured API base URL", () => {
+    expect(chatApiUrl("/api/v1/chat", " http://127.0.0.1:8000/ "))
+      .toBe("http://127.0.0.1:8000/api/v1/chat");
   });
 });

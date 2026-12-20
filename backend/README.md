@@ -165,6 +165,15 @@ configuration. For full chat retrieval, the configured multilingual E5 model
 must also be present locally at `EMBEDDING_MODEL_PATH`; the retrieval path uses
 Torch and Transformers and does not download model files at runtime.
 
+### Windows native PostgreSQL driver note
+
+On Windows systems where Application Control blocks Psycopg's bundled `libpq`
+DLL, native Python startup may fail with `ImportError: no pq wrapper available`.
+This is an operating-system code integrity restriction, not a DHARA database
+configuration error. Use the Docker backend as the primary local runtime. Do not
+disable Smart App Control, Defender, or Code Integrity to work around it. An
+approved compatible driver installation or WSL2 can be evaluated separately.
+
 ### Containerized backend
 
 Build and start the backend with the existing PostgreSQL service from the

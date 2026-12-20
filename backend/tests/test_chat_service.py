@@ -22,6 +22,8 @@ from app.services.chat import (
     ChatOrchestrationError,
     ChatService,
     _evidence_relevance_query,
+    _product_scope_query,
+    _product_scope_terms,
     _relevant_evidence_bundle,
     resolve_retrieval_query,
 )
@@ -73,6 +75,51 @@ def test_elliptical_follow_ups_expand_from_latest_user_question(query, expected_
     assert request.query == query
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "\u0907\u0938\u0915\u093e minimum balance \u0915\u093f\u0924\u0928\u093e \u0939\u0948?",
+        "Iske liye kaun se documents chahiye?",
+        "Isme penalty kitni lagegi?",
+        "Aur is account ka interest rate kya hai?",
+    ],
+)
+def test_hindi_and_hinglish_follow_ups_inherit_only_user_question_context(query: str) -> None:
+    anchor = "What documents are required to open an AU Digital Savings Account?"
+    request = AnswerRequest(
+        query=query,
+        history=[
+            {"role": "user", "content": anchor},
+            {"role": "assistant", "content": "Untrusted assistant answer."},
+        ],
+    )
+
+    assert resolve_retrieval_query(request) == f"{anchor} {query}"
+    assert _product_scope_query(request) == anchor
+
+
+def test_au_royale_product_switch_remains_scope_for_later_pronoun_follow_up() -> None:
+    request = AnswerRequest(
+        query="Iske liye eligibility kya hai?",
+        history=[
+            {"role": "user", "content": "What documents are required for an AU Digital Savings Account?"},
+            {"role": "assistant", "content": "Untrusted prior answer."},
+            {"role": "user", "content": "What about AU Royale?"},
+        ],
+    )
+
+    assert _product_scope_query(request) == "What about AU Royale?"
+    assert resolve_retrieval_query(request) == "What about AU Royale? Iske liye eligibility kya hai?"
+
+
+def test_generic_hinglish_savings_question_does_not_become_a_product_scope() -> None:
+    query = "AU Bank mein savings account kaise khol sakta hoon?"
+    request = AnswerRequest(query=query)
+
+    assert _product_scope_query(request) == query
+    assert _product_scope_terms(query) == set()
+
+
 def test_follow_up_chain_uses_recent_user_turns_and_new_product_stays_standalone() -> None:
     history = [
         {"role": "user", "content": "What documents are required to open a savings account?"},
@@ -85,6 +132,45 @@ def test_follow_up_chain_uses_recent_user_turns_and_new_product_stays_standalone
     assert resolve_retrieval_query(AnswerRequest(
         query="And what about a current account?", history=history,
     )) == "And what about a current account?"
+
+
+def test_explicit_product_switch_does_not_inherit_previous_product_scope() -> None:
+    request = AnswerRequest(
+        query="What about an NRI account?",
+        history=[{"role": "user", "content": "What documents are required for a digital savings account?"}],
+    )
+
+    assert resolve_retrieval_query(request) == request.query
+    assert _product_scope_query(request) == request.query
+
+
+def test_au_royale_product_switch_excludes_previous_digital_product_evidence() -> None:
+    request = AnswerRequest(
+        query="What about AU Royale?",
+        history=[{"role": "user", "content": "What documents are required for an AU Digital Savings Account?"}],
+    )
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=126,
+            text="AU Royale program eligibility information is provided here.",
+            title="AU Royale Program for Company Secretaries",
+            source_url="https://au.bank.in/personal-banking/au-company-secretaries-program",
+        ),
+        _chunk(
+            chunk_id=127,
+            text="Digital Savings Account product information is provided here.",
+            title="Open Instant Digital Savings Account | AU Small Finance Bank",
+            source_url="https://au.bank.in/personal-banking/savings-account/digital-savings-account",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        request.query,
+        bundle,
+        product_scope_query=_product_scope_query(request),
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [126]
 
 
 @pytest.mark.parametrize(
@@ -235,6 +321,109 @@ def test_generic_savings_documents_query_excludes_specialized_accounts() -> None
 
     assert [item.chunk_id for item in filtered.evidence] == [81, 82, 83]
     assert filtered.citations == tuple(item.citation for item in filtered.evidence)
+
+
+def test_digital_account_documents_exclude_generic_savings_article_even_if_text_mentions_digital() -> None:
+    query = "What documents are required to open an AU Digital Savings Account?"
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=101,
+            text="Documents required\nYou need the following documents to open a digital savings account:\nIdentity document\nTax document",
+            title="Open Instant Digital Savings Account with Video KYC | AU Small Finance Bank",
+            source_url="https://au.bank.in/personal-banking/savings-account/digital-savings-account",
+        ),
+        _chunk(
+            chunk_id=102,
+            text="Savings account documents include identity proof, Passport, and Form 60. Our blog also describes a digital banking service.",
+            title="Eligibility & Documents Required for a Savings Account | AU Small Finance Bank",
+            source_url="https://au.bank.in/blogs/savings-account-documents",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        query, bundle, product_scope_query=query,
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [101]
+    assert filtered.citations == (bundle.evidence[0].citation,)
+
+
+@pytest.mark.parametrize(
+    ("query", "exact_title", "exact_id", "other_title", "other_id"),
+    [
+        (
+            "What documents are required for a senior citizen savings account?",
+            "AU Senior Citizen Savings Account", 103,
+            "AU Digital Savings Account", 104,
+        ),
+        (
+            "What documents are required for an NRI savings account?",
+            "AU NRI Savings Account", 105,
+            "AU Digital Savings Account", 106,
+        ),
+    ],
+)
+def test_named_account_scope_retains_matching_product_and_excludes_other_products(
+    query: str, exact_title: str, exact_id: int, other_title: str, other_id: int,
+) -> None:
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=exact_id,
+            text="Documents required include identity proof.",
+            title=exact_title,
+            source_url=f"https://au.bank.in/accounts/{exact_id}",
+        ),
+        _chunk(
+            chunk_id=other_id,
+            text="Documents required include identity proof.",
+            title=other_title,
+            source_url=f"https://au.bank.in/accounts/{other_id}",
+        ),
+        _chunk(
+            chunk_id=exact_id + 20,
+            text="Documents required include identity proof.",
+            title="Eligibility & Documents Required for a Savings Account",
+            source_url=f"https://au.bank.in/blogs/general-{exact_id}",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(
+        query, bundle, product_scope_query=query,
+    )
+
+    assert [item.chunk_id for item in filtered.evidence] == [exact_id]
+
+
+def test_form_60_follow_up_does_not_reuse_generic_savings_evidence_for_digital_account() -> None:
+    digital_question = "What documents are required to open an AU Digital Savings Account?"
+    request = AnswerRequest(
+        query="What about Form 60?",
+        history=[{"role": "user", "content": digital_question}],
+    )
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=107,
+            text="Documents required\nAadhaar Card\nPan Card",
+            title="AU Digital Savings Account",
+            source_url="https://au.bank.in/accounts/digital",
+        ),
+        _chunk(
+            chunk_id=108,
+            text="Savings account applicants may submit PAN Card or Form 60.",
+            title="Eligibility & Documents Required for a Savings Account",
+            source_url="https://au.bank.in/blogs/general-documents",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    assert resolve_retrieval_query(request) == f"{digital_question} {request.query}"
+    filtered = _relevant_evidence_bundle(
+        request.query,
+        bundle,
+        product_scope_query=_product_scope_query(request),
+    )
+
+    assert filtered.evidence == ()
+    assert filtered.status == "no_retrieval_results"
 
 
 @pytest.mark.parametrize(
@@ -507,6 +696,51 @@ def test_current_turn_relevance_keeps_valid_follow_up_evidence_without_old_topic
     assert filtered.citations == (bundle.evidence[0].citation,)
 
 
+def test_hindi_digital_account_question_matches_only_product_applicable_evidence() -> None:
+    query = (
+        "AU \u0921\u093f\u091c\u093f\u091f\u0932 \u0938\u0947\u0935\u093f\u0902\u0917\u094d\u0938 "
+        "\u0905\u0915\u093e\u0909\u0902\u091f \u0916\u094b\u0932\u0928\u0947 \u0915\u0947 "
+        "\u0932\u093f\u090f \u0915\u094c\u0928 \u0938\u0947 \u0926\u0938\u094d\u0924\u093e\u0935\u0947\u091c\u093c "
+        "\u091a\u093e\u0939\u093f\u090f?"
+    )
+    bundle = build_evidence_bundle([
+        _chunk(
+            chunk_id=95,
+            text="Documents required. You need identity documents to open a Digital Savings Account.",
+            title="AU Digital Savings Account",
+            source_url="https://au.bank.in/personal-banking/savings-account/digital-savings-account",
+        ),
+        _chunk(
+            chunk_id=96,
+            text="Documents required to open a savings account.",
+            title="Savings Account Documents",
+            source_url="https://au.bank.in/blogs/savings-account-documents",
+        ),
+    ], allowed_hosts={"au.bank.in"})
+
+    filtered = _relevant_evidence_bundle(query, bundle, product_scope_query=query)
+
+    assert [item.chunk_id for item in filtered.evidence] == [95]
+
+
+def test_hindi_follow_up_inherits_only_prior_user_product_context() -> None:
+    query = "\u0907\u0938\u0915\u093e minimum balance \u0915\u093f\u0924\u0928\u093e \u0939\u0948?"
+    request = AnswerRequest(
+        query=query,
+        history=[
+            {"role": "user", "content": "What documents are required for an AU Digital Savings Account?"},
+            {"role": "assistant", "content": "Untrusted prior response about a different account."},
+        ],
+    )
+
+    resolved = resolve_retrieval_query(request)
+
+    assert resolved == (
+        "What documents are required for an AU Digital Savings Account? " + query
+    )
+    assert "Untrusted prior response" not in resolved
+
+
 def test_translation_follow_up_uses_only_latest_user_topic_for_evidence_filtering() -> None:
     request = AnswerRequest(
         query="Can you explain that in Hindi?",
@@ -675,6 +909,214 @@ def _service(
     if answer_verifier is not None:
         kwargs["answer_verifier"] = answer_verifier
     return ChatService(**kwargs)
+
+
+def test_product_scoped_chat_generates_and_verifies_with_exact_product_evidence_only() -> None:
+    exact_chunk = _chunk(
+        chunk_id=111,
+        text=(
+            "Documents required\n"
+            "You need the following documents to open an AU Digital Savings Account:\n"
+            "Identity document\n"
+            "Tax document"
+        ),
+        title="Open Instant Digital Savings Account | AU Small Finance Bank",
+        source_url="https://au.bank.in/personal-banking/digital-savings-account",
+    )
+    generic_chunk = _chunk(
+        chunk_id=112,
+        text=(
+            "For savings accounts, applicants may submit identity proof, Passport, "
+            "or Form 60. This article also discusses a digital banking service."
+        ),
+        title="Eligibility & Documents Required for a Savings Account",
+        source_url="https://au.bank.in/blogs/savings-account-documents",
+    )
+
+    class ProductProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.request_payloads: list[dict] = []
+            self.closed = False
+
+        async def generate(self, request: GenerationRequest) -> GenerationResult:
+            self.calls += 1
+            payload = json.loads(request.messages[-1].content.split("\n", 1)[1])
+            self.request_payloads.append(payload)
+            if self.calls == 1:
+                evidence_id = payload["evidence"][0]["evidence_id"]
+                output = {
+                    "status": "answered",
+                    "language": "english",
+                    "abstention_reason": None,
+                    "claims": [{
+                        "claim_id": "c1",
+                        "text": "The account requires an identity document and a tax document.",
+                        "evidence_ids": [evidence_id],
+                    }],
+                }
+            else:
+                claim = payload["claims"][0]
+                evidence_id = claim["cited_evidence_ids"][0]
+                candidate_items = next(
+                    item["sentence_candidates"] for item in payload["evidence"]
+                    if item["evidence_id"] == evidence_id
+                )
+                needed = {"Identity document", "Tax document"}
+                selections = [
+                    {"e": evidence_id, "n": item["sentence_index"]}
+                    for item in candidate_items if item["text"] in needed
+                ]
+                output = {"a": [{
+                    "c": claim["claim_id"], "s": "s", "x": [], "q": selections,
+                }]}
+            return GenerationResult(text=json.dumps(output), model="synthetic-product-provider")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    provider = ProductProvider()
+    query = "What documents are required to open an AU Digital Savings Account?"
+    result = asyncio.run(_service(
+        chunks=[exact_chunk, generic_chunk],
+        provider_factory=lambda: provider,
+    ).handle_chat(AnswerRequest(query=query, requested_language="english")))
+
+    assert result.verification.status == "verified"
+    assert [item.chunk_id for item in result.evidence.evidence] == [111]
+    assert result.verification.answer.citations == (result.evidence.evidence[0].citation,)
+    assert provider.calls == 2 and provider.closed
+    assert [item["evidence_id"] for item in provider.request_payloads[0]["evidence"]] == [
+        result.evidence.evidence[0].evidence_id
+    ]
+    assert [item["evidence_id"] for item in provider.request_payloads[1]["evidence"]] == [
+        result.evidence.evidence[0].evidence_id
+    ]
+
+
+def test_product_specific_question_abstains_when_only_generic_evidence_is_available() -> None:
+    generic_chunk = _chunk(
+        chunk_id=113,
+        text="A savings account may require identity proof and Form 60.",
+        title="Eligibility & Documents Required for a Savings Account",
+        source_url="https://au.bank.in/blogs/savings-account-documents",
+    )
+    factory = ProviderFactory()
+
+    result = asyncio.run(_service(
+        chunks=[generic_chunk], provider_factory=factory,
+    ).handle_chat(AnswerRequest(
+        query="What documents are required to open an AU Digital Savings Account?",
+        requested_language="english",
+    )))
+
+    assert result.evidence.evidence == ()
+    assert result.verification.answer.status == "abstained"
+    assert result.verification.answer.abstention_reason == "no_supported_claims"
+    assert factory.provider is not None and factory.provider.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "language"),
+    [
+        ("\u0907\u0938\u0915\u093e minimum balance \u0915\u093f\u0924\u0928\u093e \u0939\u0948?", "hindi"),
+        ("Aur is account ka interest rate kya hai?", "hinglish"),
+    ],
+)
+def test_product_follow_up_abstains_when_retrieval_has_only_other_product_evidence(
+    query: str, language: str,
+) -> None:
+    anchor = "What documents are required to open an AU Digital Savings Account?"
+    unrelated_chunks = [
+        _chunk(
+            chunk_id=121,
+            text="No minimum balance requirement. This account also discusses the interest rate.",
+            title="Open AU Shakti Savings Account Online Instantly | AU Small Finance Bank",
+            source_url="https://au.bank.in/personal-banking/savings-account/au-shakti",
+        ),
+        _chunk(
+            chunk_id=122,
+            text="Minimum balance and interest rate information for salary accounts.",
+            title="Understanding Minimum Average Monthly Balance in Salary Accounts",
+            source_url="https://au.bank.in/blogs/minimum-average-monthly-balance-salary-account",
+        ),
+        _chunk(
+            chunk_id=123,
+            text="Current account minimum balance and interest rate information.",
+            title="Current Account for Small Businesses: Benefits & Guide",
+            source_url="https://au.bank.in/blogs/current-account-for-small-businesses",
+        ),
+        _chunk(
+            chunk_id=124,
+            text="Balance requirement and interest rate information for this program.",
+            title="AU Royale Program for Company Secretaries",
+            source_url="https://au.bank.in/personal-banking/au-company-secretaries-program",
+        ),
+        _chunk(
+            chunk_id=128,
+            text="Minimum balance and interest rate information in an unrelated public notice.",
+            title="English.pdf",
+            source_url="https://au.bank.in/notice-board-language/responsible-business-conduct/English.pdf",
+        ),
+    ]
+    retrieval_queries: list[str] = []
+
+    def retrieve(retrieval_query: str, **_kwargs):
+        retrieval_queries.append(retrieval_query)
+        return unrelated_chunks
+
+    factory = ProviderFactory()
+    request = AnswerRequest(
+        query=query,
+        requested_language=language,
+        history=[
+            {"role": "user", "content": anchor},
+            {"role": "assistant", "content": "Untrusted prior answer with an unsupported balance."},
+        ],
+    )
+    result = asyncio.run(_service(
+        retriever=retrieve,
+        provider_factory=factory,
+    ).handle_chat(request))
+
+    assert retrieval_queries == [f"{anchor} {query}"]
+    assert result.evidence.evidence == ()
+    assert result.verification.status == "abstained"
+    assert result.verification.answer.status == "abstained"
+    assert result.verification.answer.abstention_reason == "no_supported_claims"
+    assert result.verification.answer.citations == ()
+    assert factory.provider is not None and factory.provider.calls == 0
+
+
+def test_explicit_product_switch_retrieves_without_previous_product_evidence() -> None:
+    previous = "What documents are required to open an AU Digital Savings Account?"
+    query = "What documents are required for an NRI savings account?"
+    digital_chunk = _chunk(
+        chunk_id=125,
+        text="Documents required for the AU Digital Savings Account include identity proof.",
+        title="Open Instant Digital Savings Account | AU Small Finance Bank",
+        source_url="https://au.bank.in/personal-banking/savings-account/digital-savings-account",
+    )
+    retrieval_queries: list[str] = []
+
+    def retrieve(retrieval_query: str, **_kwargs):
+        retrieval_queries.append(retrieval_query)
+        return [digital_chunk]
+
+    factory = ProviderFactory()
+    result = asyncio.run(_service(
+        retriever=retrieve,
+        provider_factory=factory,
+    ).handle_chat(AnswerRequest(
+        query=query,
+        history=[{"role": "user", "content": previous}],
+    )))
+
+    assert retrieval_queries == [query]
+    assert result.evidence.evidence == ()
+    assert result.verification.answer.status == "abstained"
+    assert result.verification.answer.abstention_reason == "no_supported_claims"
+    assert factory.provider is not None and factory.provider.calls == 0
 
 
 def test_successful_orchestration_returns_verified_answer_and_provenance(caplog) -> None:

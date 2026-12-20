@@ -1,0 +1,16 @@
+﻿fastapi
+uvicorn
+pydantic
+pydantic-settings
+httpx
+numpy
+psycopg[binary]
+sqlalchemy
+alembic
+pgvector
+python-dotenv
+beautifulsoup4
+trafilatura
+pymupdf
+celery
+redis

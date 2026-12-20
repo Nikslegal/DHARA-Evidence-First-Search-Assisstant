@@ -19,6 +19,7 @@ from app.retrieval.embeddings import (
     EXPECTED_DIMENSION,
     EmbeddingModelError,
     LocalMultilingualEmbedder,
+    create_local_embedder,
 )
 from app.schemas.retrieval import VectorRetrievedChunk
 
@@ -79,10 +80,14 @@ def _stored_vector(chunk: DocumentChunk, *, model_id: str, dimension: int) -> li
 
 def _default_embedder() -> LocalMultilingualEmbedder:
     settings = get_settings()
-    return LocalMultilingualEmbedder(
+    return create_local_embedder(
         resolve_repository_path(settings.embedding_model_path),
         model_id=settings.planned_embedding_model,
         dimension=settings.planned_embedding_dim,
+        backend=settings.embedding_backend,
+        onnx_model_path=resolve_repository_path(settings.embedding_onnx_model_path),
+        hf_api_token=settings.hf_api_token,
+        hf_api_timeout_seconds=settings.hf_api_timeout_seconds,
     )
 
 

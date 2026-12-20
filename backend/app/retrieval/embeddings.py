@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Callable, Protocol, Sequence
 
 import numpy as np
+import httpx
 
 
 MODEL_ID = "intfloat/multilingual-e5-small"
@@ -85,6 +86,141 @@ class _TransformersCpuBackend:
             return hidden_states, attention_mask
         except Exception as exc:
             raise EmbeddingModelError(f"Local embedding inference failed: {exc}") from exc
+
+
+class _OnnxCpuBackend:
+    """ONNX Runtime CPU adapter returning token states and attention masks."""
+
+    def __init__(self, model_path: Path) -> None:
+        if not model_path.is_file():
+            raise EmbeddingModelError(
+                f"ONNX embedding model not found at {model_path}. "
+                "Check EMBEDDING_ONNX_MODEL_PATH."
+            )
+        tokenizer_path = model_path.parent
+        try:
+            import onnxruntime as ort
+            from transformers import AutoTokenizer
+        except ImportError as exc:
+            raise EmbeddingModelError(
+                "ONNX dependencies are missing. Install onnxruntime and transformers."
+            ) from exc
+
+        try:
+            self._tokenizer = AutoTokenizer.from_pretrained(
+                str(tokenizer_path), local_files_only=True
+            )
+            self._session = ort.InferenceSession(
+                str(model_path), providers=["CPUExecutionProvider"]
+            )
+            self._input_names = {item.name for item in self._session.get_inputs()}
+            required = {"input_ids", "attention_mask"}
+            if not required.issubset(self._input_names):
+                raise ValueError("ONNX model is missing required tokenizer inputs")
+        except Exception as exc:
+            raise EmbeddingModelError(
+                f"Could not load ONNX embedding model from {model_path}: {exc}"
+            ) from exc
+
+    def encode_token_states(
+        self, texts: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        try:
+            tokens = self._tokenizer(
+                list(texts),
+                padding=True,
+                truncation=True,
+                max_length=MAX_SEQUENCE_LENGTH,
+                return_tensors="np",
+            )
+            input_ids = np.asarray(tokens["input_ids"], dtype=np.int64)
+            attention_mask = np.asarray(tokens["attention_mask"], dtype=np.int64)
+            feed = {
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+            }
+            if "token_type_ids" in self._input_names:
+                feed["token_type_ids"] = np.asarray(
+                    tokens.get("token_type_ids", np.zeros_like(input_ids)),
+                    dtype=np.int64,
+                )
+            output = self._session.run(None, feed)
+            if not output:
+                raise ValueError("ONNX model returned no outputs")
+            return np.asarray(output[0]), attention_mask
+        except Exception as exc:
+            raise EmbeddingModelError(f"ONNX embedding inference failed: {exc}") from exc
+
+
+class _HuggingFaceApiBackend:
+    """Hugging Face Inference API adapter for feature extraction."""
+
+    def __init__(self, model_id: str, api_token: str | None, timeout_seconds: float) -> None:
+        if not api_token or not api_token.strip():
+            raise EmbeddingModelError("HF_API_TOKEN is required when hf_api backend is selected.")
+        self._url = f"https://router.huggingface.co/hf-inference/models/{model_id}/pipeline/feature-extraction"
+        self._headers = {"Authorization": f"Bearer {api_token.strip()}"}
+        self._timeout = timeout_seconds
+
+    def encode_token_states(self, texts: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+        try:
+            response = httpx.post(
+                self._url,
+                headers=self._headers,
+                json={"inputs": list(texts), "options": {"wait_for_model": True}},
+                timeout=self._timeout,
+            )
+            response.raise_for_status()
+            vectors = np.asarray(response.json(), dtype=np.float32)
+        except Exception as exc:
+            raise EmbeddingModelError(f"Hugging Face API embedding request failed: {exc}") from exc
+        if vectors.ndim == 2 and vectors.shape == (len(texts), EXPECTED_DIMENSION):
+            vectors = vectors[:, None, :]
+            return vectors, np.ones((len(texts), 1), dtype=np.int64)
+        if vectors.ndim == 3 and vectors.shape[0] == len(texts) and vectors.shape[2] == EXPECTED_DIMENSION:
+            return vectors, np.ones(vectors.shape[:2], dtype=np.int64)
+        raise EmbeddingModelError(f"Hugging Face API returned unexpected shape {vectors.shape}")
+
+
+def create_local_embedder(
+    model_path: Path | str,
+    *,
+    model_id: str = MODEL_ID,
+    dimension: int = EXPECTED_DIMENSION,
+    backend: str = "pytorch",
+    onnx_model_path: Path | str | None = None,
+    hf_api_token: str | None = None,
+    hf_api_timeout_seconds: float = 30.0,
+    batch_size: int = 8,
+) -> "LocalMultilingualEmbedder":
+    """Create the explicitly selected local embedding backend."""
+    if backend == "pytorch":
+        return LocalMultilingualEmbedder(
+            model_path,
+            model_id=model_id,
+            dimension=dimension,
+            batch_size=batch_size,
+        )
+    if backend == "onnx":
+        if onnx_model_path is None:
+            raise EmbeddingModelError(
+                "ONNX backend selected but EMBEDDING_ONNX_MODEL_PATH is not configured."
+            )
+        return LocalMultilingualEmbedder(
+            onnx_model_path,
+            model_id=model_id,
+            dimension=dimension,
+            batch_size=batch_size,
+            backend_factory=_OnnxCpuBackend,
+        )
+    if backend == "hf_api":
+        api_backend = _HuggingFaceApiBackend(model_id, hf_api_token, hf_api_timeout_seconds)
+        return LocalMultilingualEmbedder(
+            "", model_id=model_id, dimension=dimension, batch_size=batch_size, backend=api_backend
+        )
+    raise EmbeddingModelError(
+        f"Unsupported EMBEDDING_BACKEND '{backend}'. Choose 'pytorch', 'onnx', or 'hf_api'."
+    )
 
 
 class LocalMultilingualEmbedder:

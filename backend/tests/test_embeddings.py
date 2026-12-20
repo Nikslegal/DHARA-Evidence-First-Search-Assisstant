@@ -10,6 +10,8 @@ import pytest
 from app.retrieval.embeddings import (
     EmbeddingModelError,
     LocalMultilingualEmbedder,
+    _HuggingFaceApiBackend,
+    create_local_embedder,
 )
 from app.retrieval.database import resolve_repository_path
 from app.core.config import get_settings
@@ -126,6 +128,7 @@ def test_valid_local_model_directory_loads_and_returns_finite_384_vector(
 
 
 def test_installed_local_e5_model_loads_and_embeds_query() -> None:
+    pytest.importorskip("torch")
     model_path = resolve_repository_path(get_settings().embedding_model_path)
     if not model_path.is_dir():
         pytest.skip("local E5 model is not installed")
@@ -135,6 +138,58 @@ def test_installed_local_e5_model_loads_and_embeds_query() -> None:
     assert vector is not None
     assert len(vector) == 384
     assert all(np.isfinite(component) for component in vector)
+
+
+@pytest.mark.parametrize("response_shape", [(2, 384), (2, 3, 384)])
+def test_hf_api_backend_embeds_prefixed_inputs(monkeypatch, response_shape) -> None:
+    import httpx
+
+    sent = {}
+
+    class Response:
+        def __init__(self, batch):
+            self.batch = batch
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            shape = ((self.batch, 384) if len(response_shape) == 2
+                     else (self.batch, response_shape[1], 384))
+            return np.ones(shape, dtype=np.float32).tolist()
+
+    def fake_post(url, **kwargs):
+        sent.update(url=url, **kwargs)
+        return Response(len(kwargs["json"]["inputs"]))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    embedder = create_local_embedder("unused", backend="hf_api", hf_api_token=" token ")
+    query = embedder.embed_query("q")
+    passages = embedder.embed_passages(["p"])
+    assert query is not None and np.linalg.norm(query) == pytest.approx(1)
+    assert np.linalg.norm(passages[0]) == pytest.approx(1)
+    assert sent["json"]["inputs"] == ["passage: p"]
+    assert sent["url"] == (
+        "https://router.huggingface.co/hf-inference/models/"
+        "intfloat/multilingual-e5-small/pipeline/feature-extraction"
+    )
+    assert sent["headers"]["Authorization"] == "Bearer token"
+
+
+def test_hf_api_requires_token_and_reports_http_error(monkeypatch) -> None:
+    import httpx
+
+    with pytest.raises(EmbeddingModelError, match="HF_API_TOKEN"):
+        create_local_embedder("unused", backend="hf_api")
+
+    def fail(*args, **kwargs):
+        request = httpx.Request("POST", "https://huggingface.co/")
+        response = httpx.Response(503, request=request)
+        raise httpx.HTTPStatusError("unavailable", request=request, response=response)
+
+    monkeypatch.setattr(httpx, "post", fail)
+    with pytest.raises(EmbeddingModelError, match="API embedding request failed"):
+        create_local_embedder("unused", backend="hf_api", hf_api_token="x").embed_query("q")
 
 
 def test_model_loading_failure_is_reported_without_fallback(tmp_path: Path) -> None:

@@ -262,6 +262,19 @@ def test_compact_batch_keeps_supported_contradicted_and_insufficient_outcomes() 
     assert assessment_array_schema["maxItems"] == 3
 
 
+def test_verifier_schema_constrains_assessment_ids_to_the_current_claim_batch() -> None:
+    schema = _assessment_output_schema(
+        2, expected_claim_ids=("claim-a", "claim-b"),
+    )
+
+    assessment_array = schema["properties"]["a"]
+    assert assessment_array["minItems"] == 2
+    assert assessment_array["maxItems"] == 2
+    assert assessment_array["items"]["properties"]["c"]["enum"] == [
+        "claim-a", "claim-b",
+    ]
+
+
 def test_ten_claims_use_two_compact_batches_with_bounded_output_budgets() -> None:
     bundle = _bundle(_chunk(1, "Synthetic evidence."))
     answer = _answer(

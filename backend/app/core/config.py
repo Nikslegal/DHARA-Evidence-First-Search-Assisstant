@@ -41,6 +41,10 @@ class Settings(BaseSettings):
     planned_embedding_model: str = "intfloat/multilingual-e5-small"
     planned_embedding_dim: int = 384
     embedding_model_path: str = "data/models/multilingual-e5-small"
+    embedding_backend: str = "pytorch"
+    embedding_onnx_model_path: str = "data/models/multilingual-e5-small/onnx/model_O4.onnx"
+    hf_api_token: str | None = None
+    hf_api_timeout_seconds: float = 30.0
 
     llm_ollama_base_url: str = "http://127.0.0.1:11434"
     llm_ollama_model: str = "qwen3.5:4b-q4_K_M"

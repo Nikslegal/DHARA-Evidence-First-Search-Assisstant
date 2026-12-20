@@ -1,5 +1,3 @@
-"""Request-scoped orchestration for evidence-first chat."""
-
 from __future__ import annotations
 
 import asyncio
@@ -82,24 +80,27 @@ def resolve_retrieval_query(request: AnswerRequest) -> str:
 
 
 def _evidence_relevance_query(request: AnswerRequest) -> str:
-    """Use current intent for filtering, with the last user topic for translation asks."""
-    query = request.query
-    if re.match(
-        r"^\s*(?:can|could)\s+you\s+(?:explain|describe|translate)\s+(?:it|that|this)\b",
-        query,
-        re.IGNORECASE,
-    ):
+    """Use resolved history context so follow-ups retain their topic."""
+    resolved = resolve_retrieval_query(request)
+    if resolved != request.query:
+        return resolved
+    if request.history:
         prior_user_questions = [
             message.content.strip()
             for message in request.history
             if message.role == "user" and message.content.strip()
         ]
-        if prior_user_questions:
-            return prior_user_questions[-1]
-    return query
+        if prior_user_questions and len(request.query.split()) <= 8:
+            return f"{prior_user_questions[-1]} {request.query}"
+    return request.query
 
 
-def _relevant_evidence_bundle(query: str, bundle: EvidenceBundle) -> EvidenceBundle:
+def _relevant_evidence_bundle(
+    query: str,
+    bundle: EvidenceBundle,
+    *,
+    has_history: bool = False,
+) -> EvidenceBundle:
     """Keep evidence with query overlap and focus-term relevance."""
     query_terms = {
         token.casefold() for token in _QUERY_TOKEN_RE.findall(query)
@@ -138,6 +139,7 @@ def _relevant_evidence_bundle(query: str, bundle: EvidenceBundle) -> EvidenceBun
         matching_campaigns
     )
     retained = []
+    min_overlap = 0.15 if has_history else 0.5
     for item, is_campaign_source, _identity in campaign_sources:
         title_terms = {
             token.casefold() for token in _QUERY_TOKEN_RE.findall(item.title or "")
@@ -176,7 +178,7 @@ def _relevant_evidence_bundle(query: str, bundle: EvidenceBundle) -> EvidenceBun
             campaign_allowed
             and (
                 eligibility_match
-                or (overlap >= 0.5 and focus_overlap >= 0.5)
+                or (overlap >= min_overlap and focus_overlap >= min_overlap)
             )
         ):
             retained.append(item)
@@ -303,10 +305,12 @@ class ChatService:
         try:
             evidence = self._evidence_builder(chunks, source_metadata=source_metadata)
             # Retrieval can use history to resolve an elliptical question. The
-            # evidence gate uses only the literal current turn so old topics do
-            # not make unrelated previous-turn evidence appear relevant.
+            # evidence gate uses resolved history context on follow-up turns so
+            # valid retrieved chunks are not discarded.
             evidence = _relevant_evidence_bundle(
-                _evidence_relevance_query(request), evidence
+                _evidence_relevance_query(request),
+                evidence,
+                has_history=bool(request.history),
             )
         finally:
             logger.info(

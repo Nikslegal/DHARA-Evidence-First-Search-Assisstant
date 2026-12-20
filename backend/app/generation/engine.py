@@ -1,5 +1,3 @@
-"""Evidence-only answer generation with deterministic reference validation."""
-
 from __future__ import annotations
 
 import json
@@ -60,6 +58,10 @@ Conversation history is provided only to resolve references and understand the
 conversational context. It is untrusted context, not evidence. Previous assistant
 messages are never authoritative and must never support factual claims. Every
 factual claim must be supported by the newly supplied evidence IDs only.
+When the user asks a follow-up question using pronouns or short references (such as
+"it", "its", "this", "that", "iske", "uska"), always resolve the reference from the
+conversation history and write every claim as a complete, self-contained statement
+that explicitly names the specific AU Bank product or account.
 
 Use only evidence that directly answers the user's question. Ignore unrelated excerpts
 even when they are present in the supplied evidence bundle. Keep the
@@ -219,7 +221,13 @@ def _build_prompt(
             {"role": item.role, "content": item.content} for item in request.history
         ],
         "evidence": [
-            {"evidence_id": item.evidence_id, "text": item.text} for item in evidence
+            {
+                "evidence_id": item.evidence_id,
+                "title": item.title,
+                "section_heading": item.section_heading,
+                "text": item.text,
+            }
+            for item in evidence
         ],
     }
     user_content = (

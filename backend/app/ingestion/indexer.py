@@ -21,7 +21,7 @@ from app.database.session import create_session_factory, create_sqlite_engine, i
 from app.ingestion.chunker import chunk_document  # noqa: E402
 from app.models.chunks import DocumentChunk  # noqa: E402
 from app.models.crawl import CrawlUrlState, CrawledDocument  # noqa: E402
-from app.retrieval.embeddings import LocalMultilingualEmbedder, PassageEmbedder  # noqa: E402
+from app.retrieval.embeddings import PassageEmbedder, create_local_embedder  # noqa: E402
 from app.schemas.crawl import IndexingSummary  # noqa: E402
 
 
@@ -113,10 +113,14 @@ def run_indexing_pipeline(
     active_embedder = (
         embedder
         if embedder is not None
-        else LocalMultilingualEmbedder(
+        else create_local_embedder(
             _resolve_repo_path(settings.embedding_model_path),
             model_id=settings.planned_embedding_model,
             dimension=settings.planned_embedding_dim,
+            backend=settings.embedding_backend,
+            onnx_model_path=_resolve_repo_path(settings.embedding_onnx_model_path),
+            hf_api_token=settings.hf_api_token,
+            hf_api_timeout_seconds=settings.hf_api_timeout_seconds,
         )
     )
 
